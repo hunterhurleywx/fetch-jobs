@@ -9,7 +9,9 @@ on:
       cam_init: {description: "HRRR/RRFS init YYYYMMDDHH", required: true}
       gfs_cycles: {description: "GFS cycles, comma-separated YYYYMMDDHH", required: true}
       extent: {description: "W,E,S,N", default: "-110,-94,35,46"}
-      models: {description: "any of hrrr rrfs gfs", default: "hrrr rrfs gfs"}
+      models: {description: "any of hrrr rrfs gfs (prototype mode)", default: "hrrr rrfs gfs"}
+      mode: {description: "prototype | case (severe-style: all CAM runs, REFS members, 3-h worst, consistency blend)", default: "prototype"}
+      last_ncep: {description: "case mode: newest NCEP cycle YYYYMMDDHH", default: ""}
 jobs:
   blizzard:
     runs-on: ubuntu-latest
@@ -19,8 +21,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q -r requirements.txt scipy matplotlib cartopy metpy
+      - run: pip install -q -r requirements.txt scipy matplotlib cartopy metpy requests
+      - name: case (severe-style)
+        if: inputs.mode == 'case'
+        run: timeout 2400 python -u blizzard/blizzard_case.py --start ${{ inputs.start }} --end ${{ inputs.end }} --last-ncep ${{ inputs.last_ncep }} --out blizzard/case_out 2>&1 | grep -v -i warning | tee blizzard/log_case.txt
       - name: run
+        if: inputs.mode != 'case'
         env:
           BLZ_START: ${{ inputs.start }}
           BLZ_END: ${{ inputs.end }}
@@ -40,4 +46,5 @@ jobs:
           name: blizzard-${{ inputs.start }}
           path: |
             blizzard/plots/
+            blizzard/case_out/
             blizzard/log_*.txt
