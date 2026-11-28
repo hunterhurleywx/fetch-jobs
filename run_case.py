@@ -18,6 +18,11 @@ from fetch import cache_path
 import scoring
 
 SCHEMES = ("current", "v2", "v3") + scoring.HAZARDS  # v3, tor/hail/wind = experimental (scoring.py)
+# EXPERIMENTAL (28 Nov 2026, research/41_hslc_placement): HSLC low-CAPE placement variant of the overall (v2) and wind
+# environments, always computed alongside and saved as extra schemes; no live product reads them. Only the day and
+# per-cycle keys (and n|) are saved for these (no per-valid-time keys), to keep results.npz small.
+EXTRA = ("v2h", "windh")
+SCHEMES = SCHEMES + EXTRA
 DIAG_KEYS = ("cape_v2", "shear", "omega", "lr75", "q2", "pwat", "z500")
 
 
@@ -82,11 +87,13 @@ def score_pool(model, inits, valid):
                     if h is not None:
                         f.update(h)
                 ing = scoring.ingredients(model, f)
-                sc = {"current": scoring.score_current(ing, fh), "v2": scoring.score_v2(ing, fh),
-                      "v3": scoring.score_v3(ing, fh, dz12)}
-                sc.update(scoring.hazard_scores(ing, f, sc["v2"], dz12))
+                hs = scoring.hslc_terms(ing)  # EXPERIMENTAL HSLC variant (research/41): extra keys v2h / windh
+                v2, v2h = scoring.score_v2(ing, fh, hslc=hs)
+                sc = {"current": scoring.score_current(ing, fh), "v2": v2, "v3": scoring.score_v3(ing, fh, dz12), "v2h": v2h}
+                sc.update(scoring.hazard_scores(ing, f, sc["v2"], dz12, hslc=hs))
                 for s in SCHEMES:
-                    out[s]["vt"][v].append(sc[s])
+                    if s not in EXTRA:  # extra schemes keep no per-valid-time member fields (memory)
+                        out[s]["vt"][v].append(sc[s])
                     per_vt[s].append(sc[s])
                 if v == v00:
                     for k in DIAG_KEYS:
@@ -131,7 +138,7 @@ def compute(conv_day, leads, log=print):
                 by_model[s]["day"][model] = d
                 res[f"n|{s}|{lead}|{model}"] = np.array(len(out[s]["day"]))
                 for v in valid:
-                    by_model[s]["vt"][v][model] = combine(out[s]["vt"][v], s, model)
+                    by_model[s]["vt"][v][model] = None if s in EXTRA else combine(out[s]["vt"][v], s, model)
                 for i in cyc_inits:
                     by_model[s]["cyc"][i][model] = combine(out[s]["cyc"].get(i, []), s, model)
             log(f"  {model:5s} {len(out['v2']['day']):4d} member-runs  {time.time() - t0:5.1f}s")
@@ -144,7 +151,7 @@ def compute(conv_day, leads, log=print):
                 if b is not None:
                     res[f"{s}|{lead}|blend|{tag}"] = b
             put("day", by_model[s]["day"])
-            for v in valid:
+            for v in ([] if s in EXTRA else valid):
                 put(f"vt{v:%Y%m%d%H}", by_model[s]["vt"][v])
             for i in cyc_inits:
                 put(f"cyc{i:%Y%m%d%H}", by_model[s]["cyc"][i])

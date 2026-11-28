@@ -122,7 +122,40 @@ def set_profile(name):
     PROFILE = PROFILES[name]
 
 
-def score_v2(ing, fh, parts=False):
+# EXPERIMENTAL (28 Nov 2026, research/41_hslc_placement; pre-registered, not used by any live product):
+# high-shear / low-CAPE (HSLC) placement variant. Where CAPE is small the live index is decided by moisture (shear
+# saturates at 20 m/s and lift is only a gate), so strongly forced, strongly sheared inland cells score below the
+# moist coast (29 Nov 2026 Day 2). The variant only RAISES low-CAPE cells that are strongly forced:
+#   wL   = 1 - ramp(CAPE_v2, 250, 750)                              low-CAPE weight (CAPE the v2 index uses)
+#   E_h  = ramp(S06, 15, 30) x ramp(-omega, 0.05, 0.40) x ramp(q2, 5, 7 g/kg) x CIN gate
+#          S06 = |V500 - V10| (m/s); omega = 500/700 hPa mean (Pa/s) smoothed 150 km as the lift term (not clipped);
+#          CIN gate = the live ramp(200 + CIN, 0, 150) (1 where the model has no CIN)
+#   env' = (1 - wL) env + wL max(env, 0.35 E_h)      applied to the raw (pre-smoothing) v2 and wind fields, then the
+#          same 100 km smoothing; the smoothing kernel is positive, so env' >= env everywhere.
+HSLC = dict(cape=(250.0, 750.0), shear=(15.0, 30.0), omega=(0.05, 0.40), q2=(5.0, 7.0), share=0.35)
+
+
+def hslc_terms(ing):
+    """(wL, E_h) of the HSLC variant for one member / valid time (raw, unsmoothed). See HSLC above."""
+    h = HSLC
+    cape = np.clip(np.nan_to_num(ing["cape_v2"], nan=0.0), 0, None)
+    wl = 1.0 - ramp(cape, *h["cape"])
+    omega = gauss(ing["omega"], 150)
+    cin = 1.0 if ing["cin_v2"] is None else ramp(200.0 + np.nan_to_num(ing["cin_v2"], nan=0.0), 0, 150)
+    # CAPE floor (added 28 Nov before any run): storms need some buoyancy; without it the zero-CAPE warm-conveyor belt
+    # (e.g. Ohio Valley / PA / NY on 29 Nov) was raised
+    e_h = (ramp(np.nan_to_num(ing["shear"], nan=0.0), *h["shear"]) * ramp(-omega, *h["omega"])
+           * ramp(np.nan_to_num(ing["q2"], nan=0.0), *h["q2"]) * cin * ramp(cape, 0.0, 100.0))
+    return wl, e_h
+
+
+def hslc_raise(env, wl, e_h):
+    """env' = (1 - wL) env + wL max(env, share x E_h); never below env."""
+    return (1.0 - wl) * env + wl * np.maximum(env, HSLC["share"] * e_h)
+
+
+def score_v2(ing, fh, parts=False, hslc=None):
+    """hslc: optional (wL, E_h) from hslc_terms; then (live score, HSLC score) is returned (parts ignored)."""
     p = PROFILE
     cape = np.clip(np.nan_to_num(ing["cape_v2"], nan=0.0), 0, None)
     c_term = np.clip(cape / ing["cape_scale"], 0, 1) ** 0.6
@@ -138,6 +171,8 @@ def score_v2(ing, fh, parts=False):
         lo, hi, cap = p["mcs"]
         raw = np.maximum(raw, cap * inst * ramp(ing["shear"], lo, hi) * lift * cin * moist)
     score = gauss(np.clip(raw, 0, 1), 100)
+    if hslc is not None:  # EXPERIMENTAL HSLC variant (research/41); the live score above is unchanged
+        return score, gauss(np.clip(hslc_raise(np.clip(raw, 0, 1), *hslc), 0, 1), 100)
     if parts:
         return score, {"inst": inst, "shear": shear, "lift": lift, "cin": cin, "moist": moist}
     return score
@@ -317,7 +352,7 @@ def hail_env(ing, f, v2, v=1):
     return env
 
 
-def wind_env(ing, f, dz12=None, v=1):
+def wind_env(ing, f, dz12=None, v=1, hslc=None):
     """EXPERIMENTAL damaging-wind environment, version 1 (research/10_hazard_forecasting/03_wind.md 4.2, 4.5).
 
     Own base environment Ew = instability (CAPE credit saturating ~1000 J/kg, lapse-rate bonus) x lift x CIN
@@ -356,13 +391,24 @@ def wind_env(ing, f, dz12=None, v=1):
         frac = 1.0 - np.nan_to_num(ml, nan=0.0) / np.maximum(c180, 1.0)
         selev = np.where(c180 >= 250.0, 1.0 - 0.5 * ramp(frac, 0.5, 0.9), 1.0)
     w = (0.2 + 0.8 * np.maximum(a, b)) * morg * selev
+    if hslc is not None:  # EXPERIMENTAL HSLC variant (research/41): (live, HSLC); the live field is unchanged
+        x = np.clip(ew * w, 0, 1)
+        return gauss(x, 100), gauss(np.clip(hslc_raise(x, *hslc), 0, 1), 100)
     return gauss(np.clip(ew * w, 0, 1), 100)
 
 
-def hazard_scores(ing, f, v2, dz12=None):
-    """Tornado / hail / wind environment scores for one member and valid time (calibrate_hazards.py)."""
-    return {"tor": tornado_env(ing, f, dz12), "hail": hail_env(ing, f, v2), "wind": wind_env(ing, f, dz12),
-            "tor2": tornado_env(ing, f, dz12, 2), "hail2": hail_env(ing, f, v2, 2), "wind2": wind_env(ing, f, dz12, 2)}
+def hazard_scores(ing, f, v2, dz12=None, hslc=None):
+    """Tornado / hail / wind environment scores for one member and valid time (calibrate_hazards.py).
+    hslc: optional (wL, E_h) from hslc_terms; then 'windh' (EXPERIMENTAL HSLC wind, research/41) is added."""
+    if hslc is not None:
+        wind, windh = wind_env(ing, f, dz12, hslc=hslc)
+    else:
+        wind, windh = wind_env(ing, f, dz12), None
+    out = {"tor": tornado_env(ing, f, dz12), "hail": hail_env(ing, f, v2), "wind": wind,
+           "tor2": tornado_env(ing, f, dz12, 2), "hail2": hail_env(ing, f, v2, 2), "wind2": wind_env(ing, f, dz12, 2)}
+    if windh is not None:
+        out["windh"] = windh
+    return out
 
 
 def trimmed_mean(stack, frac=0.1):
