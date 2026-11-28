@@ -1,0 +1,43 @@
+name: blizzard
+run-name: "blizzard ${{ inputs.start }}-${{ inputs.end }} | ${{ inputs.models }}"
+# Blizzard Conditions Index (March 2026 prototype, uncalibrated): HRRR / RRFS hourly median of one run, GFS lagged runs.
+on:
+  workflow_dispatch:
+    inputs:
+      start: {description: "first valid time YYYYMMDDHH", required: true}
+      end: {description: "last valid time YYYYMMDDHH", required: true}
+      cam_init: {description: "HRRR/RRFS init YYYYMMDDHH", required: true}
+      gfs_cycles: {description: "GFS cycles, comma-separated YYYYMMDDHH", required: true}
+      extent: {description: "W,E,S,N", default: "-110,-94,35,46"}
+      models: {description: "any of hrrr rrfs gfs", default: "hrrr rrfs gfs"}
+jobs:
+  blizzard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r requirements.txt scipy matplotlib cartopy metpy
+      - name: run
+        env:
+          BLZ_START: ${{ inputs.start }}
+          BLZ_END: ${{ inputs.end }}
+          BLZ_INIT: ${{ inputs.cam_init }}
+          BLZ_GFS_CYCLES: ${{ inputs.gfs_cycles }}
+          BLZ_EXTENT: ${{ inputs.extent }}
+        run: |
+          cd blizzard
+          for m in ${{ inputs.models }}; do
+            case $m in hrrr) f=blizzard_prob_hrrr.py;; rrfs) f=blizzard_prob_rrfs.py;; gfs) f=blizzard_prob.py;; esac
+            echo "::group::$m"; timeout 1500 python -u $f 2>&1 | grep -v -i warning | tee log_$m.txt; echo "::endgroup::"
+          done
+          ls -la plots/*/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blizzard-${{ inputs.start }}
+          path: |
+            blizzard/plots/
+            blizzard/log_*.txt

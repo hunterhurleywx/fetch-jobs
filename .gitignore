@@ -55,3 +55,4 @@ cache/
 !/preloaded/
 !/warnings/
 /preloaded/__pycache__/
+!/blizzard/
