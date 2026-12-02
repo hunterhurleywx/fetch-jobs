@@ -7,6 +7,7 @@ Run download_case.py first. Outputs go to cases/<date>/output/.
 import argparse
 import os
 import time
+import zipfile
 from datetime import datetime
 
 import numpy as np
@@ -22,7 +23,52 @@ SCHEMES = ("current", "v2", "v3") + scoring.HAZARDS  # v3, tor/hail/wind = exper
 # environments, always computed alongside and saved as extra schemes; no live product reads them. Only the day and
 # per-cycle keys (and n|) are saved for these (no per-valid-time keys), to keep results.npz small.
 EXTRA = ("v2h", "windh")
+# EXPERIMENTAL (2 Dec 2026, research/53_regime_lowcape): regime-aware v2h / windh (0-3 km lapse rate, low-level shear,
+# low-CAPE deep-shear saturation); saved like v2h / windh, read by no live product (POGS_HSLC=r opts in for maps).
+EXTRA = EXTRA + ("v2r", "windr")
 SCHEMES = SCHEMES + EXTRA
+LLR_KEYS = ("t2m", "zs", "sp") + tuple(f"{k}{p}" for p in (1000, 975, 950, 925, 900, 850, 800, 750, 700, 650, 600,
+                                                            550, 500, 450, 400, 300) for k in ("z", "t"))
+_LLR_LOG = {}  # model -> [member-times with LLR, without]
+
+
+def llr_for(model, init, fh, mem, f):
+    """0-3 km lapse rate (K/km) for v2r from the model's upper-air set (research/53 README, 'LLR per model'), or None.
+
+    Column: T / Z at every pressure level the set carries (GFS gfs_snd 21 levels, HRES hres_snd 12, GEFS gefs_pl /
+    EPS eps_pl 7) plus T2m from the same set. Surface height: GFS 'zs' (model terrain); else the model's own surface
+    pressure ('sp' of the set or of the main file, HRES / EPS) placed on the column in ln p; else (GEFS: no sp in its
+    sets) the static GFS terrain scoring.orography(). CAMs carry no column without add-ons: None (live behaviour).
+    Read on its own (never merged into f), so no live field can change."""
+    if model not in UA_SET:
+        return None
+    p = fetch.cache_path(UA_SET[model], init, fh, mem if model in ("gefs", "eps") else "det")
+    if fetch.skipped(UA_SET[model], init) or not os.path.exists(p):
+        return None
+    shp = f["u10"].shape
+    try:
+        with np.load(p) as z:
+            ua = {}
+            for k in LLR_KEYS:
+                if k in z.files:
+                    a = z[k]
+                    a = a if a.shape == shp else a[::2, ::2]  # gfs_snd / hres_snd: 0.25 deg, same corner
+                    if a.shape == shp:
+                        ua[k] = a.astype(float)
+    except (zipfile.BadZipFile, EOFError, ValueError, OSError):
+        return None
+    pl = [(int(k[1:]), ua[k], ua[f"t{k[1:]}"]) for k in ua if k.startswith("z") and k != "zs" and f"t{k[1:]}" in ua]
+    if "t2m" not in ua or len(pl) < 3:
+        return None
+    if "zs" in ua:
+        zs = ua["zs"]
+    elif "sp" in ua or "sp" in f:
+        zs = scoring.surface_height_from_sp(ua.get("sp", f.get("sp")), ua["t2m"], pl)
+    else:
+        zs = scoring.orography()
+    return scoring.lapse_rate_0_3km(ua["t2m"], zs, [(z_, t_) for _, z_, t_ in pl])
+
+
 DIAG_KEYS = ("cape_v2", "shear", "omega", "lr75", "q2", "pwat", "z500")
 
 
@@ -88,9 +134,13 @@ def score_pool(model, inits, valid):
                         f.update(h)
                 ing = scoring.ingredients(model, f)
                 hs = scoring.hslc_terms(ing)  # EXPERIMENTAL HSLC variant (research/41): extra keys v2h / windh
-                v2, v2h = scoring.score_v2(ing, fh, hslc=hs)
-                sc = {"current": scoring.score_current(ing, fh), "v2": v2, "v3": scoring.score_v3(ing, fh, dz12), "v2h": v2h}
-                sc.update(scoring.hazard_scores(ing, f, sc["v2"], dz12, hslc=hs))
+                llr = llr_for(model, init, fh, mem, f)  # EXPERIMENTAL regime-aware variant (research/53): v2r / windr
+                _LLR_LOG.setdefault(model, [0, 0])[llr is None] += 1
+                rg = scoring.regime_terms(ing, hs, llr)
+                v2, v2h, v2r = scoring.score_v2(ing, fh, hslc=hs, regime=rg)
+                sc = {"current": scoring.score_current(ing, fh), "v2": v2, "v3": scoring.score_v3(ing, fh, dz12), "v2h": v2h,
+                      "v2r": v2r}
+                sc.update(scoring.hazard_scores(ing, f, sc["v2"], dz12, hslc=hs, regime=rg))
                 for s in SCHEMES:
                     out[s]["vt"][v].append(sc[s])  # v2h / windh too: the window maps use them (Hunter 2 Dec)
                     per_vt[s].append(sc[s])
@@ -127,6 +177,7 @@ def compute(conv_day, leads, log=print):
             if ens_skipped(model, lead):  # Days 2-1: EPS / GEFS not downloaded (regional-only blend)
                 continue
             t0 = time.time()
+            n_llr = list(_LLR_LOG.get(model, [0, 0]))
             minits = cams.get(model, inits)
             out, diag = score_pool(model, minits, valid)
             if model in cams and not out["v2"]["day"]:
@@ -142,7 +193,9 @@ def compute(conv_day, leads, log=print):
                     by_model[s]["vt"][v][model] = combine(out[s]["vt"][v], s, model)
                 for i in cyc_inits:
                     by_model[s]["cyc"][i][model] = combine(out[s]["cyc"].get(i, []), s, model)
-            log(f"  {model:5s} {len(out['v2']['day']):4d} member-runs  {time.time() - t0:5.1f}s")
+            got, miss = (a - b for a, b in zip(_LLR_LOG.get(model, [0, 0]), n_llr))
+            llr_note = f"  v2r LLR {got}/{got + miss}" + ("  (no 0-3 km column: R2 off, live behaviour)" if got == 0 else "")
+            log(f"  {model:5s} {len(out['v2']['day']):4d} member-runs  {time.time() - t0:5.1f}s{llr_note}")
         for s in SCHEMES:
             def put(tag, fields):
                 for m, f in fields.items():

@@ -154,8 +154,81 @@ def hslc_raise(env, wl, e_h):
     return (1.0 - wl) * env + wl * np.maximum(env, HSLC["share"] * e_h)
 
 
-def score_v2(ing, fh, parts=False, hslc=None):
-    """hslc: optional (wL, E_h) from hslc_terms; then (live score, HSLC score) is returned (parts ignored)."""
+# EXPERIMENTAL (2 Dec 2026, research/53_regime_lowcape; pre-registered, not used by any live product): regime-aware
+# v2 ('v2r' / 'windr') = the live HSLC-aware v2h / windh plus three items from research/50_seasonal_thresholds §3:
+#   R2  E_h x (0.5 + 0.5 ramp(LLR, 4.5, 6.0 K/km)); LLR = 0-3 km AGL lapse rate (lapse_rate_0_3km). Factor 1 (live
+#       behaviour) where a model has no column (CAMs without add-ons) or the column does not reach 3 km AGL.
+#   R3  E_h x (0.6 + 0.4 ramp(|V850 - V10|, 8, 18 m/s)); factor 1 where the model has no 850 hPa wind.
+#   R5  main v2 deep-shear term in the low-CAPE regime: (1 - wL) ramp(S06, 10, hi) + wL k ramp(S06, 10, hi + 5),
+#       k = 1 (the old maximum of the ramp; both ramps top out at 1). This is a re-ranking, not a raise: for
+#       10 < S06 < hi + 5 the low-CAPE term is LOWER than live (at S06 = hi = 20 m/s and wL = 1: 0.667 instead of 1);
+#       at S06 <= 10 or >= hi + 5 it is unchanged. So v2r can be below v2h; it never lies below its own base.
+REGIME = dict(llr=(4.5, 6.0), llr_floor=0.5, llshear=(8.0, 18.0), llshear_floor=0.6, shear_extra=5.0, shear_k=1.0)
+
+
+def lapse_rate_0_3km(t2m, z_sfc, levels):
+    """0-3 km AGL lapse rate (K/km), positive when T falls with height.
+
+    t2m: 2 m temperature (K); z_sfc: surface height (m, same datum as the level heights);
+    levels: [(Z, T), ...] pressure-level geopotential height (m) and temperature (K), any order.
+    T at z_sfc + 3000 m is linearly interpolated in height on the column (z_sfc + 2 m, T2m) + every level whose Z lies
+    above the previous point (levels at or below ground, i.e. the model's extrapolated ones, are skipped).
+    LLR = (T2m - T(z_sfc + 3 km)) / (2.998 km). NaN where the column does not reach z_sfc + 3 km."""
+    t2m = np.asarray(t2m, float)
+    z0 = np.asarray(z_sfc, float) + 2.0
+    zt = z0 - 2.0 + 3000.0
+    lv = sorted(levels, key=lambda zt_: float(np.nanmean(zt_[0])))  # bottom to top (by mean height)
+    zp, tp = np.broadcast_to(z0, t2m.shape).copy(), t2m.copy()
+    out = np.full(t2m.shape, np.nan)
+    for z, t in lv:
+        z, t = np.asarray(z, float), np.asarray(t, float)
+        ok = np.isfinite(z) & np.isfinite(t) & (z > zp)
+        hit = ok & np.isnan(out) & (zt <= z)
+        frac = np.where(hit, (zt - zp) / np.where(hit, z - zp, 1.0), 0.0)
+        out = np.where(hit, tp + frac * (t - tp), out)
+        zp, tp = np.where(ok, z, zp), np.where(ok, t, tp)
+    return (t2m - out) / ((zt - z0) / 1000.0)
+
+
+def surface_height_from_sp(sp, t2m, levels_p):
+    """Model surface height (m) from surface pressure (Pa): Z interpolated in ln p between the pressure levels that
+    bracket sp; below the lowest level, hypsometric with the mean of T2m and that level's T.
+    levels_p: [(p_hPa, Z, T), ...]."""
+    lv = sorted(levels_p, key=lambda x: -x[0])  # bottom (highest p) first
+    lnsp = np.log(np.asarray(sp, float) / 100.0)
+    p0, z0, t0 = lv[0]
+    out = z0 + _RD_G * 0.5 * (np.asarray(t2m, float) + t0) * (np.log(p0) - lnsp)
+    for (pa, za, _), (pb, zb, _) in zip(lv[:-1], lv[1:]):
+        inside = (lnsp <= np.log(pa)) & (lnsp > np.log(pb))
+        out = np.where(inside, za + (zb - za) * (np.log(pa) - lnsp) / (np.log(pa) - np.log(pb)), out)
+    return out
+
+
+def regime_terms(ing, hslc, llr=None):
+    """(wL, E_h') for v2r / windr: the live (wL, E_h) from hslc_terms with E_h x R2 x R3 (see REGIME above)."""
+    r = REGIME
+    wl, e_h = hslc
+    f_lr = 1.0
+    if llr is not None:
+        lo = r["llr_floor"]
+        f_lr = np.where(np.isfinite(llr), lo + (1.0 - lo) * ramp(np.nan_to_num(llr, nan=0.0), *r["llr"]), 1.0)
+    f_ll = 1.0
+    if "llshear" in ing:
+        lo = r["llshear_floor"]
+        s = ing["llshear"]
+        f_ll = np.where(np.isfinite(s), lo + (1.0 - lo) * ramp(np.nan_to_num(s, nan=0.0), *r["llshear"]), 1.0)
+    return wl, e_h * f_lr * f_ll
+
+
+def regime_shear(shear, wl, shear_hi):
+    """R5: deep-shear term whose saturation point rises from shear_hi to shear_hi + 5 m/s with the low-CAPE weight."""
+    r = REGIME
+    return (1.0 - wl) * ramp(shear, 10.0, shear_hi) + wl * r["shear_k"] * ramp(shear, 10.0, shear_hi + r["shear_extra"])
+
+
+def score_v2(ing, fh, parts=False, hslc=None, regime=None):
+    """hslc: optional (wL, E_h) from hslc_terms; then (live score, HSLC score) is returned (parts ignored).
+    regime: optional (wL, E_h') from regime_terms (needs hslc); then (live, HSLC, regime-aware v2r) is returned."""
     p = PROFILE
     cape = np.clip(np.nan_to_num(ing["cape_v2"], nan=0.0), 0, None)
     c_term = np.clip(cape / ing["cape_scale"], 0, 1) ** 0.6
@@ -172,6 +245,13 @@ def score_v2(ing, fh, parts=False, hslc=None):
         raw = np.maximum(raw, cap * inst * ramp(ing["shear"], lo, hi) * lift * cin * moist)
     score = gauss(np.clip(raw, 0, 1), 100)
     if hslc is not None:  # EXPERIMENTAL HSLC variant (research/41); the live score above is unchanged
+        if regime is not None:  # EXPERIMENTAL regime-aware v2r (research/53): R5 shear term, then the R2/R3 raise
+            raw_r = inst * regime_shear(ing["shear"], regime[0], p["shear_hi"]) * lift * cin * moist
+            if "mcs" in p:
+                lo, hi, cap = p["mcs"]
+                raw_r = np.maximum(raw_r, cap * inst * ramp(ing["shear"], lo, hi) * lift * cin * moist)
+            return (score, gauss(np.clip(hslc_raise(np.clip(raw, 0, 1), *hslc), 0, 1), 100),
+                    gauss(np.clip(hslc_raise(np.clip(raw_r, 0, 1), *regime), 0, 1), 100))
         return score, gauss(np.clip(hslc_raise(np.clip(raw, 0, 1), *hslc), 0, 1), 100)
     if parts:
         return score, {"inst": inst, "shear": shear, "lift": lift, "cin": cin, "moist": moist}
@@ -352,7 +432,7 @@ def hail_env(ing, f, v2, v=1):
     return env
 
 
-def wind_env(ing, f, dz12=None, v=1, hslc=None):
+def wind_env(ing, f, dz12=None, v=1, hslc=None, regime=None):
     """EXPERIMENTAL damaging-wind environment, version 1 (research/10_hazard_forecasting/03_wind.md 4.2, 4.5).
 
     Own base environment Ew = instability (CAPE credit saturating ~1000 J/kg, lapse-rate bonus) x lift x CIN
@@ -393,14 +473,21 @@ def wind_env(ing, f, dz12=None, v=1, hslc=None):
     w = (0.2 + 0.8 * np.maximum(a, b)) * morg * selev
     if hslc is not None:  # EXPERIMENTAL HSLC variant (research/41): (live, HSLC); the live field is unchanged
         x = np.clip(ew * w, 0, 1)
+        if regime is not None:  # EXPERIMENTAL regime-aware windr (research/53): same base, E_h x R2 x R3 in the raise
+            return (gauss(x, 100), gauss(np.clip(hslc_raise(x, *hslc), 0, 1), 100),
+                    gauss(np.clip(hslc_raise(x, *regime), 0, 1), 100))
         return gauss(x, 100), gauss(np.clip(hslc_raise(x, *hslc), 0, 1), 100)
     return gauss(np.clip(ew * w, 0, 1), 100)
 
 
-def hazard_scores(ing, f, v2, dz12=None, hslc=None):
+def hazard_scores(ing, f, v2, dz12=None, hslc=None, regime=None):
     """Tornado / hail / wind environment scores for one member and valid time (calibrate_hazards.py).
-    hslc: optional (wL, E_h) from hslc_terms; then 'windh' (EXPERIMENTAL HSLC wind, research/41) is added."""
-    if hslc is not None:
+    hslc: optional (wL, E_h) from hslc_terms; then 'windh' (EXPERIMENTAL HSLC wind, research/41) is added.
+    regime: optional (wL, E_h') from regime_terms (needs hslc); then 'windr' (EXPERIMENTAL, research/53) too."""
+    windr = None
+    if hslc is not None and regime is not None:
+        wind, windh, windr = wind_env(ing, f, dz12, hslc=hslc, regime=regime)
+    elif hslc is not None:
         wind, windh = wind_env(ing, f, dz12, hslc=hslc)
     else:
         wind, windh = wind_env(ing, f, dz12), None
@@ -408,6 +495,8 @@ def hazard_scores(ing, f, v2, dz12=None, hslc=None):
            "tor2": tornado_env(ing, f, dz12, 2), "hail2": hail_env(ing, f, v2, 2), "wind2": wind_env(ing, f, dz12, 2)}
     if windh is not None:
         out["windh"] = windh
+    if windr is not None:
+        out["windr"] = windr
     return out
 
 

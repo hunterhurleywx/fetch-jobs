@@ -49,7 +49,8 @@ ramp = scoring.ramp
 #   M3 boundary search 26-42N, 105-80W (was 28-42N, 105-92W / -90W): the Southeast gets its own boundary;
 #   M1 the boundary-relative (Dial) classes apply only inside the boundary band G_w (-50..+150 km); elsewhere the
 #      climatological prior (point shear/SRH do not separate supercell from QLCS: Thompson 2012);
-#   M9 cool season (Nov-Mar): low MLCAPE moves supercell share to linear (Thompson 2012 winter split);
+#   M9 low MLCAPE in a cool airmass moves supercell share to linear (Thompson 2012 winter split; regime trigger since
+#      2 Dec 2026, was Nov-Mar months: see MODE_MONTHS below);
 #   M8 the pooled shares are blended with the prior by lead (more at long range).
 V2 = os.environ.get("POGS_MODE_V2", "") == "1"
 ROW_S, LON_E_LINE, LON_E_FRONT = (26, -80, -80) if V2 else (28, -92, -90)
@@ -59,6 +60,11 @@ PRIOR = np.array([0.19, 0.28, 0.28, 0.25])
 PRIOR_SRC = ("NDJF tornado mode mix discrete 19 / cluster 25 / cell-in-line 28 / QLCS 27 % (research/39 full-text table); "
              "cell-in-line -> semi-discrete/embedded, cluster -> disorganized/cluster")
 COOL = (11, 12, 1, 2, 3)
+# M9 trigger (2 Dec 2026, research/53_regime_lowcape R1; research/50 §1.11-1.12: regime, not calendar): the low-CAPE
+# shift to linear applies wherever CAPE is low, in any month, weighted by a cool-airmass factor 1 - ramp(T2m, 15, 20 C)
+# where the model's T2m is available (upper-air set / CAM add-on), so warm-season low-CAPE pulse air is left alone.
+# POGS_MODE_MONTHS=1 restores the old Nov-Mar month gate (no T2m factor).
+MODE_MONTHS = os.environ.get("POGS_MODE_MONTHS", "") == "1"
 MODELS =("gfs", "gefs", "hres", "eps", "nam12", "rrfs", "nam", "hrrr", "rap", "refs")
 REGIONAL = {"nam12", "rrfs", "nam", "hrrr", "rap", "refs"}
 CAM_ADD = {"hrrr": "hrrr_add", "nam": "nam_add", "rap": "rap_add", "nam12": "nam12_add"}
@@ -95,7 +101,7 @@ def load_fields(m, init, fh, mem):
     if m in UA_SET:
         ua = fetch.read_cached(UA_SET[m], init, fh, mem if m in ("gefs", "eps") else "det")
         if ua is not None:
-            for k in ("u700", "v700", "u300", "v300"):
+            for k in ("u700", "v700", "u300", "v300", "t2m"):  # t2m: M9 cool-airmass factor (regime trigger)
                 if k in ua:
                     a = ua[k] if ua[k].shape == shp else ua[k][::2, ::2]
                     if a.shape == shp:
@@ -107,6 +113,8 @@ def load_fields(m, init, fh, mem):
             if all(v is not None for v in pairs.values()):
                 rot = fetch.earth_relative(m, dict(pairs))  # add-on CAM winds are cached grid-relative
                 out.update({k: v.astype(float) for k, v in rot.items()})
+            if add.get("tmp_2_m") is not None and add["tmp_2_m"].shape == shp:  # M9 cool-airmass factor
+                out["t2m"] = add["tmp_2_m"].astype(float)
     return out
 
 
@@ -246,8 +254,15 @@ def mode_at(fl, line, nrm, cn):
     if V2:
         g = np.where(far, 0.0, Gw)[None]
         shares = g * np.nan_to_num(shares) + (1 - g) * PRIOR[:, None, None]
-        if fl.get("month") in COOL and "cape" in fl:
+        if MODE_MONTHS:  # old trigger: calendar Nov-Mar only
+            low = (1 - ramp(np.nan_to_num(fl["cape"]), 300, 900)) if fl.get("month") in COOL and "cape" in fl else None
+        elif "cape" in fl:  # regime trigger (R1): low CAPE in any month x cool airmass where T2m is known
             low = 1 - ramp(np.nan_to_num(fl["cape"]), 300, 900)  # NDJF SBCAPE QLCS 299 vs discrete 899 (Childs 2018)
+            if "t2m" in fl:
+                low = low * (1 - ramp(np.nan_to_num(fl["t2m"], nan=273.15) - 273.15, 15.0, 20.0))
+        else:
+            low = None
+        if low is not None:
             mv = 0.5 * low * (shares[0] + shares[1])
             f0 = shares[0] / np.maximum(shares[0] + shares[1], 1e-9)
             shares = np.stack([shares[0] - mv * f0, shares[1] - mv * (1 - f0), shares[2] + mv, shares[3]])

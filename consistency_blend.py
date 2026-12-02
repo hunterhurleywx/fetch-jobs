@@ -178,7 +178,10 @@ def main():
     # whenever the case has them. POGS_HSLC=0 falls back to the old index.
     hs_on = os.environ.get("POGS_HSLC", "1") != "0" and any(k.startswith(f"v2h|{L}|") for k in res.files)
     SEV, WIND = ("v2h", "windh") if hs_on else ("v2", "wind")
-    print(f"index: {'low-CAPE-aware (v2h / windh)' if hs_on else 'v2 / wind'}")
+    # EXPERIMENTAL opt-in (research/53_regime_lowcape): POGS_HSLC=r uses the regime-aware v2r / windr when present
+    if os.environ.get("POGS_HSLC") == "r" and any(k.startswith(f"v2r|{L}|") for k in res.files):
+        SEV, WIND = "v2r", "windr"
+    print(f"index: {'regime-aware (v2r / windr, EXPERIMENTAL)' if SEV == 'v2r' else 'low-CAPE-aware (v2h / windh)' if hs_on else 'v2 / wind'}")
     for m in ("gfs", "gefs", "hres", "eps", "nam12", "rrfs", "nam", "hrrr", "rap", "refs"):
         if f"{L}__{m}__p_model" not in z.files or m in a.exclude or m in RETIRED:  # retired: NAM 3 km / NAM 12 km
             continue
