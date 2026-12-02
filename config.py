@@ -194,8 +194,8 @@ def cam_pools(conv_day, lead):
         pools = {"hrrr": [h(6), h(0)], "nam": [h(12), h(6), h(0)], "rap": [h(9), h(3)], "nam12": [h(12), h(6), h(0)]}
     elif lead == 3:  # NAM 12 km and RRFS run to 84 h, so their 12Z / 18Z / 00Z runs before Day 3 issuance reach the window
         pools = {"nam12": [h(12), h(6), h(0)], "rrfs": [h(12), h(6), h(0)]}
-    else:
-        return {}
+    else:  # Days 4+: no CAM by default; a real-time override can add the 84 h RRFS runs that reach the window
+        pools = {}  # (Hunter 2 Dec 2026: "lets add rrfs first"; display-only, track blend gives CAMs no share at Day 3+)
     # Real-time override, e.g. POGS_CAM_RUNS="nam12:2026103012,2026103018,2026103100,2026103106;rrfs:..."
     # replaces those models' runs with the newest ones, for whichever lead is being run (nowcast-style)
     for part in filter(None, os.environ.get("POGS_CAM_RUNS", "").split(";")):
