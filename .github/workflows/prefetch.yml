@@ -1,0 +1,98 @@
+name: prefetch
+run-name: prefetch ${{ inputs.date }} | ${{ inputs.leads }}${{ inputs.cam_runs != '' && ' | latest CAMs' || '' }}${{ inputs.addons == '0' && ' | no add-ons' || '' }}${{ inputs.pool_end != '' && format(' | pool to {0}', inputs.pool_end) || '' }}${{ inputs.skip != '' && ' | frozen' || '' }}
+# Split download for a brand-new case (research/48_split_download). A plan job lists the slices (prefetch_slices.py:
+# one source of truth, also used by remote_case.py --split to count jobs); then one runner per slice pulls what R2
+# already has for its sets, downloads the rest and pushes it back. Each runner has its own network and 4 decode cores.
+# Afterwards remote_case.py dispatches the normal case.yml with the same inputs: it pulls everything from R2 and only
+# scores (anything a slice failed to fetch, case.yml still downloads itself). Same env as case.yml's download steps, so
+# POGS_POOL_END, POGS_CAM_RUNS, POGS_SKIP and the Day 2-1 ensemble skip (config.ens_skipped) select the same runs.
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Convective day (YYYY-MM-DD)"
+        required: true
+      leads:
+        description: "SPC lead days, space separated"
+        default: "8 7 6 5 4 3 2 1"
+      cam_runs:
+        description: "Optional Day 1 CAM run override, e.g. hrrr:2026102919,2026102920;rap:2026102923 (as case.yml)"
+        default: ""
+      addons:
+        description: "1 = also the checklist add-on sets (as case.yml); 0 = scoring-only sets"
+        default: "1"
+      pool_end:
+        description: "Real-time: end every lead's global pool at this cycle (YYYYMMDDHH), as case.yml"
+        default: ""
+      skip:
+        description: "Runs to leave out as if missing (POGS_SKIP), as case.yml"
+        default: ""
+
+env:
+  POGS_CACHE: ${{ github.workspace }}/../pogs_cache  # main disk, not /tmp (GitHub /tmp is a 7.7 GB tmpfs; see case.yml)
+  POGS_CAM_RUNS: ${{ inputs.cam_runs }}
+  POGS_POOL_END: ${{ inputs.pool_end }}
+  POGS_SKIP: ${{ inputs.skip }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      count: ${{ steps.p.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - name: Slices for this case (fails if case.yml's model lists and the slices drift apart)
+        id: p
+        run: python -u prefetch_slices.py plan "${{ inputs.date }}" --leads ${{ inputs.leads }} --addons "${{ inputs.addons }}" --github-output "$GITHUB_OUTPUT"
+
+  slice:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.slice }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: hhwx-model-cache
+      MODELS: ${{ matrix.models }}
+      PART: ${{ matrix.part }}
+      DL_TIMEOUT: "6000"  # 100 min; then the push step still saves whatever finished
+    defaults:
+      run:
+        shell: bash  # -eo pipefail, so a failing download fails its step even through `| tee`
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt boto3
+      - name: Free runner disk (as case.yml)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - name: Runner size
+        run: echo "cores=$(nproc)"; free -g; df -h /tmp . || true
+      - name: Pull this slice's bundles from R2 (anything already cached is not downloaded again)
+        run: python -u r2_cache.py pull "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MODELS ${PART:+--part $PART}
+      - name: Download ${{ matrix.models }} ${{ matrix.part }} (${{ matrix.steps }} model-steps before the cache check)
+        run: |
+          timeout --kill-after=60 "$DL_TIMEOUT" \
+            python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MODELS ${PART:+--part $PART} \
+            --ncep-workers ${{ matrix.ncep }} --ec-workers ${{ matrix.ec }} --decode-procs 4 2>&1 | tee download.log
+      - name: Push new decoded fields to R2
+        if: always()
+        run: python -u r2_cache.py push "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MODELS ${PART:+--part $PART}
+      - name: Disk used
+        if: always()
+        run: du -sh "$POGS_CACHE" || true; df -h . || true

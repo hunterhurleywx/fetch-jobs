@@ -6,6 +6,7 @@
 !/config.py
 !/fetch.py
 !/download_case.py
+!/prefetch_slices.py
 !/remote_fetch.py
 !/remote_case.py
 !/r2_cache.py

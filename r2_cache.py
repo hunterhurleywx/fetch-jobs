@@ -1,7 +1,7 @@
 """Decoded-field cache in Cloudflare R2, so reruns skip the raw-GRIB download.
 
     python r2_cache.py pull 2025-03-14 --leads 8 7 6 5 4 3 2 1 --models gfs gefs ... [--manifest m.json]
-    python r2_cache.py push 2025-03-14 --leads ...            --models ...  [--manifest m.json]
+    python r2_cache.py push 2025-03-14 --leads ...            --models ...  [--manifest m.json] [--part 1/2]
 
 One object per model and cycle: cache/<model>/<YYYYMMDDHH>.tar, holding that cycle's decoded 0.5 deg
 npz files (already compressed, so the tar is not). `pull` fetches the bundles this case needs that exist;
@@ -9,6 +9,7 @@ npz files (already compressed, so the tar is not). `pull` fetches the bundles th
 or have gained files since the pull (a cycle first used for Day 4 can
 later gain Day 2 hours). _MISSING markers are never uploaded, so an unpublished real-time cycle is
 retried later instead of being remembered as missing.
+--part K/N (split download, prefetch.yml): only the bundles of that part's cycles (download_case.part_filter).
 Credentials: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT, R2_BUCKET (env). Without them it
 does nothing, so runs without R2 still work.
 """
@@ -25,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from config import CACHE_DIR
-from download_case import case_tasks
+from download_case import case_tasks, part_filter
 
 KEYS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT")
 
@@ -41,9 +42,9 @@ def client():
                         config=Config(max_pool_connections=32, retries={"max_attempts": 5}))
 
 
-def cycles(date, leads, models):
+def cycles(date, leads, models, part=""):
     conv_day = datetime.strptime(date, "%Y-%m-%d")
-    return sorted({(m, i) for m, i, _ in case_tasks(conv_day, leads, models)})
+    return sorted({(m, i) for m, i, _ in part_filter(case_tasks(conv_day, leads, models), part)})
 
 
 def local_files(model, init):
@@ -143,13 +144,14 @@ def main():
     ap.add_argument("--models", nargs="+", required=True)
     ap.add_argument("--manifest", default=os.path.join(CACHE_DIR, "r2_manifest.json"),
                     help="file counts per bundle at pull time (push uploads only what grew)")
+    ap.add_argument("--part", default="", help="K/N: only part K of N of each model's cycles (split download)")
     a = ap.parse_args()
     s3 = client()
     if s3 is None:
         print("R2 credentials not set: skipping")
         return 0
     bucket = os.environ.get("R2_BUCKET", "hhwx-model-cache")
-    todo = cycles(a.date, a.leads, a.models)
+    todo = cycles(a.date, a.leads, a.models, a.part)
     if a.action == "pull":
         with ThreadPoolExecutor(16) as ex:
             counts = list(ex.map(lambda mi: pull_one(s3, bucket, *mi), todo))
