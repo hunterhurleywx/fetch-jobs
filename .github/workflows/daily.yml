@@ -1,0 +1,158 @@
+name: daily-guidance
+run-name: daily ${{ inputs.cycle || 'auto' }} | days ${{ inputs.days || 'auto' }}${{ inputs.dry_run == '1' && ' | plan only' || '' }}
+# Automatic daily HHwx guidance, Days 1-8 (research/54_daily_pipeline/README.md). No Claude involved:
+#   plan     daily_run.py plan probes what is posted (.idx / .index of each run's last needed hour) and picks the global
+#            pool end, the ECMWF skips and the Day 1-2 CAM runs (HRRR, RAP from 03Z the day before, REFS, RRFS shown only).
+#   day      one case.yml job per display day (matrix), daily=1: R2 pull, downloads of whatever is new, scoring, CI layer,
+#            then daily_run.py products (track blend, 2x2 maps, 21-03Z maps) -> artifact daily-<date>.
+#   publish  collects every day's outputs into the R2 archive (daily/<run>/...), uploads the run summary as artifact
+#            daily-summary, and (only with publish_pages=1) force-pushes a one-commit static page to gh-pages.
+# SCHEDULE IS DISABLED until Hunter enables it: uncomment the two cron lines below (GitHub runs them in UTC, often 5-30 min
+# late). 09:40Z: GFS/GEFS 00Z complete (~05/07Z), ECMWF 00Z ENS (~08:30Z), SPC D1/D2 06Z, D3 ~0830Z, D4-8 ~09-10Z.
+# 21:10Z: 12Z GFS/GEFS (~17/19Z) and ECMWF 12Z ENS (~20:30Z) complete; Day 1 is under way, so the 12Z run does Days 2-8.
+on:
+  # schedule:
+  #   - cron: "40 9 * * *"
+  #   - cron: "10 21 * * *"
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: "Global pool end: auto (newest complete GFS+GEFS cycle) | 00 | 12 (today) | YYYYMMDDHH"
+        default: "auto"
+      days:
+        description: "Display days, space separated (1 = today). Empty = 1-8 for a 00Z/06Z pool, 2-8 for 12Z/18Z"
+        default: ""
+      addons:
+        description: "1 = also the checklist add-on downloads (pre-launch checklist: maps need main + x + UA only)"
+        default: "0"
+      calibration:
+        description: "repo = calib/ (14-case fit, live default) | promoted = recalibrate.py's R2 calibration/current/"
+        default: "repo"
+      archive:
+        description: "1 = upload the outputs to R2 daily/<run>/ (verification needs this)"
+        default: "1"
+      publish_pages:
+        description: "1 = force-push the latest maps + index.html to the gh-pages branch (public once Pages is on)"
+        default: "0"
+      dry_run:
+        description: "1 = plan only (prints the pool end, skips and CAM runs per day; nothing else runs)"
+        default: "0"
+
+concurrency:
+  group: daily-guidance
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      count: ${{ steps.p.outputs.count }}
+      run: ${{ steps.p.outputs.run }}
+      plan: ${{ steps.p.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Plan (probe what is posted; one row per display day)
+        id: p
+        run: python -u daily_run.py plan --cycle "${{ inputs.cycle || 'auto' }}" ${{ inputs.days != '' && format('--days {0}', inputs.days) || '' }} --json-out plan.json --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-plan
+          path: plan.json
+          retention-days: 14
+
+  day:
+    needs: plan
+    if: needs.plan.outputs.count != '0' && inputs.dry_run != '1'
+    name: Day ${{ matrix.day }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8  # <= 15 concurrent jobs project cap (GitHub free: 20); a verify run adds 1
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/case.yml
+    with:
+      date: ${{ matrix.date }}
+      leads: ${{ matrix.lead }}
+      cam_runs: ${{ matrix.cam_runs }}
+      pool_end: ${{ matrix.pool_end }}
+      skip: ${{ matrix.skip }}
+      ec_cin: "1"
+      addons: ${{ inputs.addons || '0' }}
+      srh: 2pt
+      mode: "0"
+      track: "0"
+      daily: "1"
+      run_tag: ${{ needs.plan.outputs.run }}
+      calibration: ${{ inputs.calibration || 'repo' }}
+    secrets: inherit
+
+  publish:
+    needs: [plan, day]
+    if: always() && needs.plan.outputs.count != '0' && inputs.dry_run != '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write  # gh-pages push (only with publish_pages=1)
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: hhwx-model-cache
+      PLAN: ${{ needs.plan.outputs.plan }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy boto3
+      - uses: actions/download-artifact@v4
+        continue-on-error: true  # every day failed: nothing to download, publish still records the failures
+        with:
+          pattern: daily-2*
+          path: daily_in
+          merge-multiple: true
+      - name: Archive the run (R2 daily/<run>/) and build the page
+        run: |
+          printf '%s' "$PLAN" > plan.json
+          ARCH=""; if [ "${{ inputs.archive || '1' }}" = "1" ]; then ARCH="--archive r2"; fi
+          PAGES=""; if [ "${{ inputs.publish_pages }}" = "1" ]; then PAGES="--pages-dir site"; fi
+          python -u daily_run.py publish --in daily_in --plan plan.json $ARCH $PAGES
+          {
+            echo "### HHwx daily run ${{ needs.plan.outputs.run }}"
+            python - <<'EOF'
+          import json
+          s = json.load(open("daily_in/summary.json"))
+          print(f"{len(s['days'])}/{len(s['plan']['days'])} days published")
+          for d in s["days"]:
+              fd = d.get("maxima", {}).get("full_day", {})
+              print(f"- Day {d['day']} {d['date']}: " + ", ".join(f"{k} max {v['max']}%" for k, v in fd.items()))
+          for x in s["failures"]:
+              print(f"- FAIL {x}")
+          EOF
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-summary
+          path: daily_in/summary.json
+          retention-days: 30
+      - name: Push the page to gh-pages (publish_pages=1 only; one orphan commit, force-pushed)
+        if: inputs.publish_pages == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd site
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "HHwx daily guidance ${{ needs.plan.outputs.run }}"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" gh-pages

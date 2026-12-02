@@ -32,6 +32,10 @@
 !/redraw_latest.py
 !/bust_summary.py
 !/calibrate_hazards.py
+!/daily_run.py
+!/verify_daily.py
+!/recalibrate.py
+!/test_daily_pipeline.py
 !/plot_hhwx.py
 !/sounding.py
 !/experimental/

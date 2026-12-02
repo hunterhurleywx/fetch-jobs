@@ -41,7 +41,9 @@ def load_geo(path):
     if not os.path.exists(path):
         return None
     with open(path) as f:
-        return [(shape(ft["geometry"]), ft["properties"]) for ft in json.load(f).get("features", [])]
+        feats = [(shape(ft["geometry"]), ft["properties"]) for ft in json.load(f).get("features", [])]
+    # SPC writes "no areas" outlooks as an empty GeometryCollection, which cartopy can't draw (3 Dec 2026 Day 8)
+    return [(g, p) for g, p in feats if not g.is_empty]
 
 
 def spc_lead_polys(case, conv_day, lead):
@@ -62,7 +64,8 @@ def spc_lead_polys(case, conv_day, lead):
     elif lead == 2:
         pats, cat = [f"day2_0600z_issued_{issue:%Y%m%d}_cat.geojson", "day2_0600z_*_cat.geojson"], True
     else:
-        pats, cat = ["day1_0600z_cat.geojson", "day1_0600z_*_cat.geojson"], True
+        h1 = os.environ.get("POGS_SPC_D1", "0600")  # real-time: 1300 / 1630 / 2000 = SPC's later Day 1 updates
+        pats, cat = [f"day1_{h1}z_cat.geojson", "day1_0600z_cat.geojson", "day1_0600z_*_cat.geojson"], True
     for p in pats:
         hits = sorted(glob.glob(os.path.join(d, p)))
         if hits:

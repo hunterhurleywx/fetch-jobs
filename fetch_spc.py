@@ -84,7 +84,7 @@ def labels(geojson_text):
     return ", ".join(str(f["properties"].get("LABEL")) for f in feats) or "no areas"
 
 
-WINTER_TIME = {"0730": "0830", "0600": "0700"}  # Day 3 / Day 2 issue an hour later (UTC) in standard time
+WINTER_TIME = {"0730": "0830", "0600": "0700", "1930": "2030"}  # Day 3 / Day 2 issue an hour later (UTC) in standard time
 
 
 def otlk(out, sources, day, issue, hhmm, name_stem, kinds, page):
@@ -102,15 +102,22 @@ def otlk(out, sources, day, issue, hhmm, name_stem, kinds, page):
     save(out, f"{name_stem}.txt", page, pre_text(page), "discussion", sources)
 
 
-def reports(conv_day):
-    """Tidy rows from the three filtered CSVs. Comments may hold unquoted commas, so split positionally."""
+def reports(conv_day, status=None):
+    """Tidy rows from the three filtered CSVs. Comments may hold unquoted commas, so split positionally.
+
+    status (optional dict): gets status["files"] = how many of the three CSVs SPC served. 3 with no rows = a quiet day
+    (verified as zero reports); 0 = not posted (yet), which daily verification must not score as a quiet day."""
     rows, urls = [], []
+    if status is not None:
+        status["files"] = 0
     for haz, typ in (("torn", "tornado"), ("wind", "wind"), ("hail", "hail")):
         url = f"{SPC}/climo/reports/{conv_day:%y%m%d}_rpts_filtered_{haz}.csv"
         urls.append(url)
         r = get(url)
         if r is None:
             continue
+        if status is not None:
+            status["files"] += 1
         for line in r.text.splitlines()[1:]:
             f = line.split(",", 7)
             if len(f) < 7:

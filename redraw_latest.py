@@ -16,7 +16,7 @@ capped at the 14-case any-severe (calibration_anysevere_14case.json).
 import argparse
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import matplotlib
 matplotlib.use("Agg")
@@ -74,6 +74,8 @@ def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108,
     The middle of the figure carries the legend (SPC outline, max marker) and, if given, the runs used per model
     (runs: list of (model name, runs string), e.g. from runs_text()). `at` is unused (kept for old callers).
     """
+    if os.environ.get("POGS_EXTENT"):  # map frame override "W,E,S,N" (default frame is the Plains box)
+        extent = tuple(float(x) for x in os.environ["POGS_EXTENT"].split(","))
     lv, cm = calibrate.SPC_LEVELS, calibrate.SPC_CMAP
     if fine:  # 3-h blocks: probabilities are small, so add 0.5 and 1% shades below the usual 2% start
         lv = [0.5, 1] + list(lv)
@@ -83,7 +85,7 @@ def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108,
     # probability lines (plus the hatched significant area) on its panel.
     per_panel = isinstance(spc, dict)
     if per_panel:
-        spc_txt = "(levels in titles)"
+        spc_txt = "outline"
     else:
         spc = [(g, lab) for g, lab in (spc or []) if lab.get("LABEL") in ("0.15", "SLGT")]
         spc_txt = "Slight risk (15% wind/hail equivalent)" if any(lab["LABEL"] == "SLGT" for _, lab in spc) else "15%"
@@ -125,6 +127,9 @@ def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108,
                                transform=plots.PC, zorder=11, alpha=0.85)
         ax.set_title(f"{PANEL_NAMES.get(nm, nm)}: Max. {vmax:.1f}%{extra}", fontsize=13)
     fig.suptitle(title, fontsize=15, fontweight="bold", y=0.98)
+    # generation stamp under the title (Hunter 2 Dec 2026): drawing time, UTC, MM/DD/YYYY
+    fig.text(0.5, 0.947, f"Generated {datetime.now(timezone.utc):%m/%d/%Y %H:%M} UTC", ha="center", va="center",
+             fontsize=11, color="#333333")
     cb = fig.colorbar(cf, ax=axes, orientation="horizontal", fraction=0.03, pad=0.04, ticks=lv[:-1])
     cb.set_label("%")
     # middle column: centred on the real gap between the map columns (map axes shrink to keep their aspect,
@@ -136,7 +141,7 @@ def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108,
     from matplotlib.patches import Patch
     handles = [Line2D([], [], color="black", lw=1.6, ls="--"),
                Line2D([], [], color="black", marker="+", ms=9, mew=1.8, lw=0)]
-    labels = [f"SPC Day {spc_lead} {spc_txt}" if spc_lead and spc else "SPC outline (none issued)", "Highest Probability"]
+    labels = [f"SPC Day {spc_lead} {spc_txt}" if spc_lead and spc else "SPC: none issued", "Highest Probability"]
     if reports is not None and len(reports):
         handles += [Line2D([], [], color="#d00000", marker="v", lw=0, mec="black", mew=0.3, ms=6),
                     Line2D([], [], color="#1f5fd6", marker="o", lw=0, mec="black", mew=0.3, ms=4),
@@ -176,6 +181,8 @@ def spc_hazard_panels(date, lead):
     stem = f"day2_0600z_issued_{issue:%Y%m%d}" if lead == 2 else "day1_0600z"
     if lead == 2 and os.environ.get("POGS_SPC_D2"):
         stem = f"day2_{os.environ['POGS_SPC_D2']}z_issued_{issue:%Y%m%d}"
+    if lead == 1 and os.environ.get("POGS_SPC_D1"):
+        stem = f"day1_{os.environ['POGS_SPC_D1']}z"
     load = lambda k: plots.load_geo(os.path.join(d, f"{stem}_{k}.geojson"))
     cat, tor, wind, hail = load("cat"), load("torn"), load("wind"), load("hail")
     if cat is None or tor is None:
@@ -220,6 +227,9 @@ def main():
         print(f"blend {k} max {p.max():.1f} OKC {at(p, 35.5, -97.5):.1f}")
     bmaps = union_cap(bmaps)
     print(f"blend severe (capped at tor+wind+hail) max {bmaps[0][1].max():.1f} OKC {at(bmaps[0][1], 35.5, -97.5):.1f}")
+    # the calibrated grids exactly as drawn on the 2x2 blend map (%; daily archive + verification, daily_run.py)
+    np.savez_compressed(O + f"probs_d{a.day}{a.tag}.npz", **{k: v.astype(np.float32) for k, v in
+                        zip(("sev", "tor", "wind", "hail"), (m[1] for m in bmaps))}, us=us)
     res = np.load(O + "results.npz")
     draw_panel(bmaps, f"HHwx Calibrated Guidance {tag}" + {"_cam": ": CAMs + NAM 12 km", "_cam_nonam12": ": CAMs"}.get(a.tag, ""),
                O + f"hhwx_d{a.day}latest_panel_blend{a.tag}.png",

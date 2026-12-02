@@ -1,0 +1,97 @@
+name: daily-verify
+run-name: verify${{ inputs.dry_run == '1' && ' | dry run' || '' }}${{ inputs.build_clim == '1' && ' | build climatology' || '' }}${{ inputs.recalibrate == '1' && ' | recalibrate' || '' }}
+# Next-day verification of the archived daily guidance (verify_daily.py; research/54_daily_pipeline/README.md): every
+# forecast whose convective day (12Z-12Z) ended >= 24 h ago, quiet days included, vs SPC filtered reports within 40 km,
+# head to head with SPC's outlook at the same lead. Appends to R2 daily/verification/*.csv, rewrites the monthly summary,
+# and leaves verify-report (checkin.txt, monthly_summary.md, new_rows.csv) for the daily check-in.
+# Monthly (first of the month) it also runs recalibrate.py refit with the pre-registered promotion rule.
+# SCHEDULE IS DISABLED until Hunter enables it: uncomment the cron lines below.
+on:
+  # schedule:
+  #   - cron: "30 14 * * *"   # daily, after SPC's filtered reports for the day before yesterday are settled
+  #   - cron: "15 15 1 * *"   # monthly recalibration (runs the verify job first)
+  workflow_dispatch:
+    inputs:
+      now:
+        description: "Optional UTC 'YYYY-MM-DDTHH:MM' override (tests / catch-up)"
+        default: ""
+      dry_run:
+        description: "1 = list the forecasts that would be verified; no fetches, no writes"
+        default: "0"
+      build_clim:
+        description: "1 = (one-off) build the SPC-report climatology from SPC's WCM files into R2 daily/climatology/clim_v1.npz first"
+        default: "0"
+      recalibrate:
+        description: "1 = also run recalibrate.py refit (promotion to calibration/current/ follows the pre-registered rule)"
+        default: "0"
+
+concurrency:
+  group: daily-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      POGS_CASES: ${{ github.workspace }}/cases
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: hhwx-model-cache
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy pandas shapely boto3 requests scipy scikit-learn
+      - name: Build the report climatology (one-off)
+        if: inputs.build_clim == '1'
+        run: |
+          python -u verify_daily.py build-clim --out clim_v1.npz
+          python - <<'EOF'
+          from daily_run import open_archive
+          open_archive("r2").put("clim_v1.npz", "climatology/clim_v1.npz")
+          print("uploaded climatology/clim_v1.npz")
+          EOF
+      - name: Verify
+        run: |
+          ARGS=""; if [ -n "${{ inputs.now }}" ]; then ARGS="--now ${{ inputs.now }}"; fi
+          if [ "${{ inputs.dry_run }}" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python -u verify_daily.py run --archive r2 --report-dir report $ARGS
+          if [ -f report/checkin.txt ]; then { echo '```'; cat report/checkin.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-report
+          path: report
+          retention-days: 30
+          if-no-files-found: ignore
+
+  recalibrate:
+    needs: verify
+    if: inputs.recalibrate == '1' || github.event.schedule == '15 15 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: hhwx-model-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy pandas shapely boto3 requests scikit-learn
+      - name: Refit and apply the pre-registered promotion rule (recalibrate.py docstring)
+        run: python -u recalibrate.py refit --archive r2 --out-dir recal_out --promote
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recalibration
+          path: recal_out
+          retention-days: 90

@@ -32,6 +32,8 @@ from config import CASES_DIR  # noqa: E402
 BLOCKS = {"b21": (18, 21, "21Z", "18-21Z (noon-3 pm CST)"), "b00": (21, 24, "00Z", "21-00Z (3-6 pm CST)"),
           "b03": (24, 27, "03Z", "00-03Z (6-9 pm CST)"), "b06": (27, 30, "06Z", "03-06Z (9 pm-midnight CST)")}
 SCHEME = {"any": "v2", "tor": "tor", "wind": "wind", "hail": "hail"}
+HSLC_SCHEME = {"any": "v2h", "wind": "windh"}   # low-CAPE-aware overall / wind, used automatically when present
+REGIME_SCHEME = {"any": "v2r", "wind": "windr"}  # EXPERIMENTAL (research/53): only with POGS_HSLC=r
 HZ = (("tor", "Tornado"), ("wind", "Wind"), ("hail", "Hail"))
 
 
@@ -68,7 +70,13 @@ def main():
         t0, t1 = conv + timedelta(hours=h0), conv + timedelta(hours=h1)
 
         def raw_product(m, hz):
-            ks = [f"{SCHEME[hz]}|{L}|{m}|vt{t:%Y%m%d%H}" for t in (t0, t1)]
+            sch = HSLC_SCHEME.get(hz, SCHEME[hz]) if os.environ.get("POGS_HSLC", "1") != "0" else SCHEME[hz]
+            if os.environ.get("POGS_HSLC") == "r" and hz in REGIME_SCHEME and all(
+                    f"{REGIME_SCHEME[hz]}|{L}|{m}|vt{t:%Y%m%d%H}" in res.files for t in (t0, t1)):
+                sch = REGIME_SCHEME[hz]   # EXPERIMENTAL opt-in (research/53): regime-aware v2r / windr
+            ks = [f"{sch}|{L}|{m}|vt{t:%Y%m%d%H}" for t in (t0, t1)]
+            if not all(k in res.files for k in ks):
+                ks = [f"{SCHEME[hz]}|{L}|{m}|vt{t:%Y%m%d%H}" for t in (t0, t1)]   # older cases: no v2h per hour
             pm, pl = f"{L}__{m}__{b}__p_model", f"{L}__{m}__{b}__p_lift"
             if not all(k in res.files for k in ks) or pm not in z.files or pl not in z.files:
                 return None
@@ -110,7 +118,8 @@ def main():
     if a.block:
         b = a.block
         span, bm, per = block_maps(b)
-        summary["blend"] = drawn(bm, f"{span} block", O + f"hhwx_d{L}_{b}_panel_blend{a.out_tag}.png", blended)
+        summary["blend"] = drawn(bm, f"{span} block", O + f"hhwx_d{L}_{b}_panel_blend{a.out_tag}.png",
+                                 [m for m in blended if m in per])
         for m, mm in per.items():
             summary[m] = drawn(mm, f"{span} block: {rl.NAMES.get(m, m)}", O + f"hhwx_d{L}_{b}_panel_{m}.png", [m])
         tag = b
@@ -126,7 +135,13 @@ def main():
         h0, h1 = BLOCKS[a.combine[0]][0] % 24, BLOCKS[a.combine[-1]][1] % 24
         tag = f"{a.combine[0]}-{a.combine[-1]}"
         np.savez_compressed(O + f"block_{tag}_d{L}{a.out_tag}.npz", **{nm: p for nm, p in comb})
-        summary["blend"] = drawn(comb, f"{h0:02d}-{h1:02d}Z", O + f"hhwx_d{L}_{tag}_panel_blend{a.out_tag}.png", blended)
+        # list only models present in every block (Day 6-8 ECMWF is 6-hourly: no 21Z/03Z, so it drops out of b00/b03)
+        used = set.intersection(*[set(p[2]) for p in parts])
+        dropped = [m for m in blended if m not in used]
+        if dropped:
+            print("not in these blocks (no 3-hourly output at this lead):", ", ".join(dropped))
+        summary["blend"] = drawn(comb, f"{h0:02d}-{h1:02d}Z", O + f"hhwx_d{L}_{tag}_panel_blend{a.out_tag}.png",
+                                 [m for m in blended if m in used])
     for k, v in summary.items():
         print(k, "  ".join(f"{nm} max {x} at {w} OKC {o}" for nm, (x, o, w) in v.items()))
     json.dump(summary, open(O + f"block_summary_{tag}{a.out_tag}.json", "w"), indent=1)

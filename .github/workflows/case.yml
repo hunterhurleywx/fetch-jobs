@@ -37,6 +37,24 @@ on:
       track:
         description: "1 = re-blend every lead with the track-record weights and draw past-case maps (artifact track-<date>)"
         default: "0"
+  # daily.yml (research/54_daily_pipeline) calls this same pipeline once per display day, with daily=1: after scoring,
+  # daily_run.py products draws the blend maps and leaves the small outputs as artifact daily-<date>. Dispatch runs never
+  # set daily, so they behave exactly as before.
+  workflow_call:
+    inputs:
+      date: {type: string, required: true}
+      leads: {type: string, default: "8 7 6 5 4 3 2 1"}
+      cam_runs: {type: string, default: ""}
+      ec_cin: {type: string, default: "1"}
+      addons: {type: string, default: "0"}
+      srh: {type: string, default: "2pt"}
+      skip: {type: string, default: ""}
+      pool_end: {type: string, default: ""}
+      mode: {type: string, default: "0"}
+      track: {type: string, default: "0"}
+      daily: {type: string, default: "0"}
+      run_tag: {type: string, default: ""}
+      calibration: {type: string, default: "repo"}
 
 jobs:
   case:
@@ -96,6 +114,9 @@ jobs:
           tail -n 3 "cases/${{ inputs.date }}/logs/download_main.log" "cases/${{ inputs.date }}/logs/download_x.log"
           exit $(( s1 || s2 ))
       - name: Push new decoded fields to R2
+        # daily runs: up to 8 days push into the same newest-cycle bundles at once; a push that loses the If-Match race
+        # six times must not stop that day's maps (the next run re-downloads what was not saved)
+        continue-on-error: ${{ inputs.daily == '1' }}
         run: python -u r2_cache.py push "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MAIN_MODELS $X_MODELS
       - name: Native CAM helicity (srh=native only; placement test 1 Nov 2026)
         if: inputs.srh == 'native'
@@ -214,6 +235,20 @@ jobs:
           name: track-${{ inputs.date }}
           path: track_out
           retention-days: 7
+      - name: Daily products (daily.yml only; track blend, 2x2 maps, 21-03Z maps, small archive files)
+        if: inputs.daily == '1'
+        continue-on-error: true
+        run: |
+          pip install -q matplotlib cartopy scikit-learn
+          python -u daily_run.py products "${{ inputs.date }}" --lead ${{ inputs.leads }} --run "${{ inputs.run_tag }}" \
+            --calibration "${{ inputs.calibration }}" --out "${{ github.workspace }}/daily_out"
+      - uses: actions/upload-artifact@v4
+        if: inputs.daily == '1'
+        with:
+          name: daily-${{ inputs.date }}
+          path: daily_out
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:
