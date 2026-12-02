@@ -1073,8 +1073,11 @@ def part_sfc():
     d = CASE["day"]
     t0, t1 = d + timedelta(hours=9), d + timedelta(hours=28)
     frames = []
+    failed = 0
     for i in range(0, len(ids), 120):
         chunk = ids[i:i + 120]
+        time.sleep(3)
+        got = False
         params = [("station", s) for s in chunk] + [("data", x) for x in ("tmpf", "dwpf", "drct", "sknt", "gust",
                                                                             "mslp", "alti", "wxcodes")]
         params += [("year1", t0.year), ("month1", t0.month), ("day1", t0.day), ("hour1", t0.hour), ("minute1", 0),
@@ -1087,11 +1090,13 @@ def part_sfc():
                 if r.status_code == 200 and r.text.startswith("station"):
                     from io import StringIO
                     frames.append(pd.read_csv(StringIO(r.text)))
+                    got = True
                     break
                 log("  asos status", r.status_code, r.text[:200])
             except Exception as e:
                 log("  asos fail", e)
-            time.sleep(5 + 10 * k)
+            time.sleep(15 + 20 * k)
+        failed += 0 if got else 1
     if not frames:
         raise RuntimeError("no ASOS data")
     df = pd.concat(frames, ignore_index=True)
@@ -1101,12 +1106,22 @@ def part_sfc():
     df.to_csv(os.path.join(OUT, "sfc_metars.csv.gz"), index=False, compression="gzip")
     SUMMARY["parts"]["sfc"]["n_obs"] = int(len(df))
     SUMMARY["parts"]["sfc"]["n_stations"] = int(df["station"].nunique())
+    SUMMARY["parts"]["sfc"]["failed_chunks"] = failed
 
     def at(t):
         lo_, hi_ = pd.Timestamp(t - timedelta(minutes=20)), pd.Timestamp(t + timedelta(minutes=10))
         s = df[(df["valid"] >= lo_) & (df["valid"] <= hi_)].copy()
         s["dt"] = (s["valid"] - pd.Timestamp(t - timedelta(minutes=7))).abs()
-        return s.sort_values("dt").groupby("station").first().reset_index()
+        s = s.sort_values("dt").groupby("station").first().reset_index()
+        if t in RAPD and len(s):  # QC: drop SLP > 4 hPa from the RAP analysis (bad barometers)
+            from scipy.spatial import cKDTree
+            A = RAPD[t]
+            tr = cKDTree(np.c_[A["lat"].ravel(), A["lon"].ravel()])
+            _, ii = tr.query(np.c_[s["lat"].values, s["lon"].values])
+            bad = np.abs(s["mslp"].values - A["mslp"].ravel()[ii]) > 4.0
+            s.loc[bad, "mslp"] = np.nan
+            SUMMARY.setdefault("sfc_slp_qc_dropped", {})[f"{t:%d/%HZ}"] = int(bad.sum())
+        return s
 
     hourly = {}
     for t in sorted(set(CASE["hourly"] + CASE["plot_times"])):
@@ -1139,7 +1154,6 @@ def part_sfc():
 
 
 def plot_stations(t, s, s3):
-    from metpy.plots import StationPlot
     from metpy.calc import reduce_point_density
     c = carto()
     pc, proj = c["pc"], c["proj"]
@@ -1170,13 +1184,21 @@ def plot_stations(t, s, s3):
             cs = ax.contour(gx, gy, gz, [-5, -4, -3, -2], colors="#6a00a8", linewidths=0.9, linestyles="--",
                             transform=pc, zorder=4)
             ax.clabel(cs, fontsize=6, fmt="%d")
-    sp = StationPlot(ax, s["lon"].values, s["lat"].values, transform=pc, fontsize=7, spacing=11, clip_on=True)
-    sp.plot_parameter("NW", np.ma.masked_invalid(s["tmpf"].values), color="#c00000")
-    sp.plot_parameter("SW", np.ma.masked_invalid(s["dwpf"].values), color="#007000")
-    sp.plot_parameter("NE", np.ma.masked_invalid(s["mslp"].values), formatter=lambda v: format(10 * v, ".0f")[-3:], color="#333333")
+    tr = pc._as_mpl_transform(ax)  # metpy StationPlot text is broken with this matplotlib; plain annotations
+    for _, r in s.iterrows():
+        for val, off, ha, va, col, fmt in ((r["tmpf"], (-4, 2), "right", "bottom", "#c00000", "{:.0f}"),
+                                           (r["dwpf"], (-4, -2), "right", "top", "#007000", "{:.0f}"),
+                                           (r["mslp"], (4, 2), "left", "bottom", "#333333", None)):
+            if not np.isfinite(val):
+                continue
+            txt = format(10 * val, ".0f")[-3:] if fmt is None else fmt.format(val)
+            ax.annotate(txt, (r["lon"], r["lat"]), xycoords=tr, xytext=off, textcoords="offset points", ha=ha,
+                        va=va, fontsize=6.5, color=col, zorder=9, annotation_clip=True)
+    ax.plot(s["lon"].values, s["lat"].values, "o", ms=1.8, color="k", transform=pc, zorder=9)
     spd = s["sknt"].values
     dr = np.deg2rad(s["drct"].values)
-    sp.plot_barb(-spd * np.sin(dr), -spd * np.cos(dr), length=6, linewidth=0.6)
+    ax.barbs(s["lon"].values, s["lat"].values, -spd * np.sin(dr), -spd * np.cos(dr), length=5.5, linewidth=0.6,
+             transform=pc, zorder=9)
     overlays(ax, t, legend=True)
     ax.set_title(f"METARs {t:%d %b %Y %H%MZ} (observed): T/Td (F), SLP, wind (kt); RTMA Td 50-65F (green), "
                  f"RAP MSLP (gray), 3-h pressure change (purple dashed, hPa)", fontsize=9, loc="left")
@@ -1536,9 +1558,13 @@ def timeseries_png():
               ("RAP", "lcl_m", 5, "RAP LCL height, 40 km mean (m)"),
               ("RAP", "shear06", 5, "RAP 0-6 km shear, 40 km mean (kt)"),
               ("RTMA", "mc", 6, "RTMA moisture convergence, max 40 km (g/kg/h)"),
-              ("RTMA", "tcdc", 5, "RTMA total cloud cover, 40 km mean (%)")]
+              ("RTMA", "tcdc", 5, "RTMA total cloud cover, 40 km mean (%)"),
+              ("RAP", "mucape", 6, "RAP MUCAPE, max within 40 km (J/kg)"),
+              ("RAP", "absv500", 5, "RAP 500 hPa abs. vorticity, 40 km mean (1e-5/s)"),
+              ("RAP", "lr75", 5, "RAP 700-500 hPa lapse rate, 40 km mean (C/km)"),
+              ("HRRR12z", "sbcape", 6, "HRRR 12Z forecast SBCAPE, max 40 km (J/kg)")]
     refs = ref_points()
-    fig, axs = plt.subplots(3, 4, figsize=(18, 11), sharex=True)
+    fig, axs = plt.subplots(4, 4, figsize=(18, 14), sharex=True)
     hrs = CASE["hourly"]
     x = [(t - CASE["day"]).total_seconds() / 3600 for t in hrs]
     tor_times = [(r["time"] - CASE["day"]).total_seconds() / 3600 for r in CASE["reports"] if r["kind"] == "tornado"]

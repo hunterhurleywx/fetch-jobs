@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf
+      - run: pip install -q numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf h5py
       - name: Observation diagnosis (obs_case.py)
         continue-on-error: true
         env:
