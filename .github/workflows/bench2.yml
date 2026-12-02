@@ -1,0 +1,68 @@
+name: bench-download2
+run-name: bench2 tests ${{ inputs.tests }} init ${{ inputs.init || 'auto' }} f${{ inputs.fh }}
+# Download-efficiency hypothesis bench (bench_download2.py, research/49): EC mirror x threads, merged byte ranges,
+# decode procs, GEFS threads, end-to-end download_all. One ubuntu-latest runner; nothing cached or pushed.
+# Results: job log summary table + artifact "bench2-results" (bench_results.json, bench_log.txt).
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: "tests to run (0 machine, 1 EC source x threads, 2 merged ranges, 3 decode, 4 GEFS threads, 5 end to end)"
+        default: "0 1 2 3 4 5"
+      init:
+        description: "YYYYMMDDHH; empty = newest 00Z run present on every EC mirror"
+        default: ""
+      fh:
+        default: "72"
+      members:
+        description: "EPS members in T1"
+        default: "20"
+      mirrors:
+        description: "T1 EC sources: google aws ecmwf"
+        default: "google aws ecmwf"
+      t1_threads:
+        default: "16 32 64 128"
+      t3_procs:
+        default: "2 4 6 8"
+      t4_threads:
+        default: "24 48 96"
+      t5_workers:
+        default: "16 48"
+      extra:
+        description: "extra flags, e.g. --t1-steps 1 --deadline 120 --merge-max-mb 64"
+        default: ""
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: bench
+        env:
+          TESTS: ${{ inputs.tests }}
+          INIT: ${{ inputs.init }}
+          FH: ${{ inputs.fh }}
+          MEMBERS: ${{ inputs.members }}
+          MIRRORS: ${{ inputs.mirrors }}
+          T1: ${{ inputs.t1_threads }}
+          T3: ${{ inputs.t3_procs }}
+          T4: ${{ inputs.t4_threads }}
+          T5: ${{ inputs.t5_workers }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          set -o pipefail
+          python -u bench_download2.py ${INIT:+--init "$INIT"} --fh "$FH" --members "$MEMBERS" --tests $TESTS \
+            --mirrors $MIRRORS --t1-threads $T1 --t3-procs $T3 --t4-threads $T4 --t5-workers $T5 $EXTRA \
+            2>&1 | tee bench_log.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench2-results
+          path: |
+            bench_results.json
+            bench_log.txt
+          if-no-files-found: warn
