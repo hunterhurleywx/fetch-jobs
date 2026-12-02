@@ -66,6 +66,26 @@ def runs_text(res, L, models, day_before_03z=""):
     return lines
 
 
+def auto_extent(fields, default, thr=2.0, pad=3.0, min_w=20.0, min_h=13.0):
+    """Frame around the signal (Hunter 2 Dec 2026: the daily runs cut off a MS/AL signal with the fixed Plains box).
+    Box = every cell where any panel >= thr %, padded, at least min_w x min_h degrees (keeps the map's shape steady),
+    clamped to CONUS. No signal -> the default box."""
+    sig = np.zeros_like(fields[0], dtype=bool)
+    for f in fields:
+        sig |= np.nan_to_num(f) >= thr
+    if not sig.any():
+        return default
+    lo, la = plots.LON2[sig], plots.LAT2[sig]
+    w, e, s, n = lo.min() - pad, lo.max() + pad, la.min() - pad, la.max() + pad
+    cx, cy = 0.5 * (w + e), 0.5 * (s + n)
+    hw, hh = max(0.5 * (e - w), 0.5 * min_w), max(0.5 * (n - s), 0.5 * min_h)
+    hw = max(hw, hh * min_w / min_h)                        # keep roughly the default aspect
+    hh = max(hh, hw * min_h / min_w)
+    w, e = max(cx - hw, -125.0), min(cx + hw, -66.0)
+    s, n = max(cy - hh, 24.0), min(cy + hh, 50.0)
+    return (w, e, s, n)
+
+
 def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108, -86, 26, 42), runs=None, fine=False,
                reports=None, dpi=110):
     """Hunter's default layout: one 2x2 image (overall, tornado, wind, hail), calibrated, SPC outline on each panel.
@@ -76,6 +96,8 @@ def draw_panel(maps, title, out, spc=None, spc_lead=None, at=None, extent=(-108,
     """
     if os.environ.get("POGS_EXTENT"):  # map frame override "W,E,S,N" (default frame is the Plains box)
         extent = tuple(float(x) for x in os.environ["POGS_EXTENT"].split(","))
+    elif os.environ.get("POGS_AUTO_EXTENT", "1") != "0":
+        extent = auto_extent([p for _, p in maps], extent)
     lv, cm = calibrate.SPC_LEVELS, calibrate.SPC_CMAP
     if fine:  # 3-h blocks: probabilities are small, so add 0.5 and 1% shades below the usual 2% start
         lv = [0.5, 1] + list(lv)
