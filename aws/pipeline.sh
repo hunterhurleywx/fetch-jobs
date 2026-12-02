@@ -48,6 +48,8 @@ progress() {  # progress <log names...>: every 2 min, the last line of each down
 }
 
 # decode processes per pass, as shares of the machine (64 cores: main 32, x 16; then UA 24, add 12, EPS add 24)
+# ECMWF request threads: 64 per pass (research/49_download_efficiency: the Google mirror scales to ~64 concurrent
+# requests; fetch.py merges nearby byte ranges across members). NCEP threads unchanged.
 q() { local v=$(( N * $1 / 64 )); [ $v -lt 1 ] && v=1; echo $v; }
 
 echo "machine: $N cores, $(free -g | awk '/Mem/{print $2}') GB RAM, $(df -h /tmp | tail -1 | awk '{print $4}') free on /tmp"
@@ -68,7 +70,7 @@ step "push main/x to R2" 1 python -u r2_cache.py push "$D" --leads $LEADS --mode
 # upper air, add-ons and EPS add-ons are independent cache sets: run all three at once
 extras() {
   progress ua add eps_add & local pp=$!
-  dl ua $(q 24) 96 24 $UA_MODELS & local p1=$!
+  dl ua $(q 24) 96 48 $UA_MODELS & local p1=$!
   local p2="" p3=""
   if [ "${ADDONS:-1}" != "0" ]; then
     dl add $(q 12) 96 16 $ADD_MODELS & p2=$!

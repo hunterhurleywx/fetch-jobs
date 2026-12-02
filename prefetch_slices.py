@@ -33,15 +33,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #   gefs_pl 149k (GEFS: ~4 min decode); GFS/HRES incl. full columns 38k (~8 GB EC + GFS 0.25 deg); CAMs ~1.5k;
 #   add-ons: eps_add 62k (~53 GB) -> 2 parts; gefs_add 81k; gfs/hres/CAM add-ons ride with their models.
 SLICES = [
-    {"name": "eps_pl", "models": ["eps_pl"], "add": [], "parts": 3, "ncep": 8, "ec": 32},
-    {"name": "eps", "models": ["eps", "eps_z"], "add": [], "parts": 1, "ncep": 8, "ec": 32},
-    {"name": "eps_x_gefs", "models": ["eps_x", "gefs", "gefs_x"], "add": [], "parts": 1, "ncep": 48, "ec": 24},
+    {"name": "eps_pl", "models": ["eps_pl"], "add": [], "parts": 3, "ncep": 8, "ec": 48},
+    {"name": "eps", "models": ["eps", "eps_z"], "add": [], "parts": 1, "ncep": 8, "ec": 48},
+    {"name": "eps_x_gefs", "models": ["eps_x", "gefs", "gefs_x"], "add": [], "parts": 1, "ncep": 48, "ec": 32},
     {"name": "gefs_pl", "models": ["gefs_pl"], "add": [], "parts": 1, "ncep": 64, "ec": 4},
     {"name": "gfs_hres", "models": ["gfs", "gfs_x", "gfs_snd", "hres", "hres_x", "hres_snd"], "add": ["gfs_add", "hres_add"],
-     "parts": 1, "ncep": 48, "ec": 24},
+     "parts": 1, "ncep": 48, "ec": 32},
     {"name": "cam", "models": ["hrrr", "rap", "rrfs", "refs", "hrrr_ci", "rap_ci", "rrfs_ci", "refs_ci"],
      "add": ["hrrr_add", "rap_add", "hrrr_sfc"], "parts": 1, "ncep": 64, "ec": 4},
-    {"name": "eps_add", "models": [], "add": ["eps_add"], "parts": 2, "ncep": 8, "ec": 32},
+    {"name": "eps_add", "models": [], "add": ["eps_add"], "parts": 2, "ncep": 8, "ec": 48},
     {"name": "gefs_add", "models": [], "add": ["gefs_add"], "parts": 1, "ncep": 64, "ec": 4},
 ]
 

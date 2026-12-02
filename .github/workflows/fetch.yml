@@ -36,7 +36,7 @@ jobs:
       - name: Download and crop
         run: |
           python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} \
-            --models ${{ inputs.models }} --ncep-workers 48 --ec-workers 16 --decode-procs 4
+            --models ${{ inputs.models }} --ncep-workers 48 --ec-workers 48 --decode-procs 4
       - name: Pack and publish
         run: |
           tar -C "$POGS_CACHE" -cf cache.tar .

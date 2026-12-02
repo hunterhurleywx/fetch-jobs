@@ -87,10 +87,10 @@ jobs:
         run: |
           mkdir -p "cases/${{ inputs.date }}/logs"
           python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MAIN_MODELS \
-            --ncep-workers 48 --ec-workers 16 --decode-procs 3 > "cases/${{ inputs.date }}/logs/download_main.log" 2>&1 &
+            --ncep-workers 48 --ec-workers 32 --decode-procs 3 > "cases/${{ inputs.date }}/logs/download_main.log" 2>&1 &
           p1=$!
           python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $X_MODELS \
-            --ncep-workers 32 --ec-workers 12 --decode-procs 2 > "cases/${{ inputs.date }}/logs/download_x.log" 2>&1 &
+            --ncep-workers 32 --ec-workers 24 --decode-procs 2 > "cases/${{ inputs.date }}/logs/download_x.log" 2>&1 &
           p2=$!
           wait $p1; s1=$?; wait $p2; s2=$?
           tail -n 3 "cases/${{ inputs.date }}/logs/download_main.log" "cases/${{ inputs.date }}/logs/download_x.log"
@@ -117,7 +117,7 @@ jobs:
       - name: Upper-air downloads (separate, lighter pass; scoring does not need them)
         continue-on-error: true
         run: |
-          python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $UA_MODELS             --ncep-workers 48 --ec-workers 16 --decode-procs 4 > "cases/${{ inputs.date }}/logs/download_ua.log" 2>&1
+          python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $UA_MODELS             --ncep-workers 48 --ec-workers 48 --decode-procs 4 > "cases/${{ inputs.date }}/logs/download_ua.log" 2>&1
           s=$?; tail -n 3 "cases/${{ inputs.date }}/logs/download_ua.log"; exit $s
       - name: Push upper-air fields to R2
         if: always()
@@ -126,7 +126,7 @@ jobs:
         if: inputs.addons != '0'
         continue-on-error: true
         run: |
-          python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $EPS_ADD             --ncep-workers 16 --ec-workers 32 --decode-procs 4 > "cases/${{ inputs.date }}/logs/download_eps_add.log" 2>&1
+          python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $EPS_ADD             --ncep-workers 16 --ec-workers 48 --decode-procs 4 > "cases/${{ inputs.date }}/logs/download_eps_add.log" 2>&1
           s=$?; tail -n 3 "cases/${{ inputs.date }}/logs/download_eps_add.log"; exit $s
       - name: Push EPS add-on fields to R2
         if: always() && inputs.addons != '0'

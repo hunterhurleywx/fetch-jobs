@@ -6,7 +6,7 @@ import zipfile
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 import eccodes
 import numpy as np
@@ -29,12 +29,33 @@ EC_BUCKET = "https://storage.googleapis.com/ecmwf-open-data"
 EC_DIRECT = "https://data.ecmwf.int/forecasts"  # fallback when the mirror has not copied a run yet
 
 _local = threading.local()
-STATS = {"bytes": 0, "requests": 0, "retries": 0}
+STATS = {"bytes": 0, "requests": 0, "retries": 0, "ec_msgs": 0, "ec_groups": 0, "ec_msg_bytes": 0, "ec_group_bytes": 0}
 _stats_lock = threading.Lock()
+
+# ECMWF range planning (research/49_download_efficiency, bench2 T2: 2.2-2.9x faster, decodes bit-identical).
+# All wanted messages of one (set, init, step) file, across every member, are sorted by offset and coalesced into
+# requests that bridge holes of <= EC_MERGE_GAP bytes and stay <= EC_MERGE_MAX bytes; the bytes in the holes are thrown
+# away. POGS_EC_MERGE=0 restores the old path (one request per member's touching run of messages) for comparison.
+EC_MERGE = os.environ.get("POGS_EC_MERGE", "1") != "0"
+EC_MERGE_GAP = int(float(os.environ.get("POGS_EC_MERGE_GAP", 1_000_000)))
+EC_MERGE_MAX = int(float(os.environ.get("POGS_EC_MERGE_MAX", 32_000_000)))
+# Merged path only: a fetching thread hands its messages to the decode pool and moves on to its next request; it waits
+# only when this many messages (~0.5-1 MB each) are already queued for decoding (memory bound, network/CPU overlap).
+EC_DECODE_BACKLOG = int(os.environ.get("POGS_EC_DECODE_BACKLOG", 256))
+_decode_slots = threading.BoundedSemaphore(EC_DECODE_BACKLOG)
 
 
 class Missing(Exception):
     """The requested file or field does not exist in the archive."""
+
+
+class PartialFetch(Exception):
+    """Some members of an ECMWF step failed (network, bad body). .done = {member: fields} of the complete members
+    (safe to save), .failed = members not fetched (left uncached; a rerun fetches only those)."""
+
+    def __init__(self, done, failed, why):
+        super().__init__(f"members {','.join(failed)} failed: {why}")
+        self.done, self.failed = done, failed
 
 
 def _session():
@@ -56,8 +77,8 @@ def http_get(url, rng=None, max_tries=8):
                     STATS["requests"] += 1
                 return r.content
             # 503 SlowDown / 5xx: back off and retry
-        except (requests.ConnectionError, requests.Timeout):
-            pass
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
+            pass  # ChunkedEncodingError = connection dropped mid-body (more likely on 32 MB merged ECMWF requests)
         with _stats_lock:
             STATS["retries"] += 1
         time.sleep(min(30, 1.5 * 2 ** attempt))
@@ -140,6 +161,74 @@ def fetch_ranges(url, wanted, grid="main"):
         for s, e, key in parts:
             fields[key] = decode_to_grid(blob[s - start:e - start + 1], grid)
     return fields
+
+
+def coalesce(msgs, gap=None, max_bytes=None):
+    """msgs: [(start, end, tag)] (inclusive byte ranges). Sorted by offset; a message joins the open request when the
+    hole before it is <= gap bytes and the request stays <= max_bytes (a single message larger than that is a request
+    of its own). Overlapping / repeated ranges join too. Returns [[start, end, [(s, e, tag), ...]], ...]."""
+    gap = EC_MERGE_GAP if gap is None else gap
+    max_bytes = EC_MERGE_MAX if max_bytes is None else max_bytes
+    out = []
+    for s, e, tag in sorted(msgs, key=lambda m: (m[0], m[1])):
+        if out and s - out[-1][1] - 1 <= gap and max(e, out[-1][1]) - out[-1][0] + 1 <= max_bytes:
+            out[-1][1] = max(out[-1][1], e)
+            out[-1][2].append((s, e, tag))
+        else:
+            out.append([s, e, [(s, e, tag)]])
+    return out
+
+
+def slice_group(blob, group):
+    """Cut one merged request's body back into its messages: [(tag, bytes)]. Raises ValueError unless the body has
+    exactly the requested length and every piece is one whole GRIB message ("GRIB" ... "7777"), so a short, long or
+    shifted body can never be decoded as some other field."""
+    start, end, parts = group
+    if len(blob) != end - start + 1:
+        raise ValueError(f"bytes {start}-{end}: got {len(blob)}, expected {end - start + 1}")
+    out = []
+    for s, e, tag in parts:
+        b = blob[s - start:e - start + 1]
+        if b[:4] != b"GRIB" or b[-4:] != b"7777":
+            raise ValueError(f"bytes {s}-{e} are not one whole GRIB message")
+        out.append((tag, b))
+    return out
+
+
+def _decode_async(buf, grid):
+    """Future for one decoded message. With DECODE_POOL: queued there and the caller returns at once, unless
+    EC_DECODE_BACKLOG messages are already waiting (then it blocks until one finishes). Without a pool: decoded now."""
+    if DECODE_POOL is None:
+        f = Future()
+        try:
+            f.set_result(decode_to_grid(buf, grid))
+        except Exception as e:  # noqa: BLE001  surfaces at .result(), like a pool error
+            f.set_exception(e)
+        return f
+    _decode_slots.acquire()
+    try:
+        f = DECODE_POOL.submit(_decode, buf, grid)
+    except BaseException:
+        _decode_slots.release()
+        raise
+    f.add_done_callback(lambda _: _decode_slots.release())
+    return f
+
+
+def fetch_group(url, group, grid="main"):
+    """One merged ECMWF request -> [(tag, decode future)]. http_get retries (8 tries, backoff) as for any request. A body
+    that fails slice_group is fetched again one message at a time (each checked the same way); anything still failing
+    raises, which costs only the members that have messages in this request."""
+    start, end, parts = group
+    try:
+        msgs = slice_group(http_get(url, (start, end)), group)
+    except ValueError:
+        with _stats_lock:
+            STATS["retries"] += 1
+        msgs = []
+        for s, e, tag in parts:
+            msgs += slice_group(http_get(url, (s, e)), [s, e, [(s, e, tag)]])
+    return [(tag, _decode_async(b, grid)) for tag, b in msgs]
 
 
 # ---------------------------------------------------------------------------
@@ -281,8 +370,57 @@ def get_ecmwf(init, fh, model, pool):
     for m in members:
         if len(want.get(m, [])) < need:
             raise Missing(f"{model} {init} f{fh} member {m} incomplete")
+    if EC_MERGE:  # members already cached (a partial earlier run) are not fetched again
+        todo = [m for m in members if not os.path.exists(cache_path(model, init, fh, m))]
+        return get_ecmwf_merged(base + ".grib2", {m: want[m] for m in todo}, grid, pool)
     futs = {m: pool.submit(fetch_ranges, base + ".grib2", want[m], grid) for m in members}
     return {m: f.result() for m, f in futs.items()}
+
+
+def get_ecmwf_merged(url, want, grid, pool):
+    """want: {member: [(start, end, key)]} in one ECMWF file. Plans merged requests across all members (coalesce), runs
+    them on `pool`, and returns {member: {key: field}} exactly as fetch_ranges would per member (same bytes per message,
+    same decode, same key order). A 403/404 on any request raises Missing (the step is missing, as before). Any other
+    failed request: the complete members are returned inside PartialFetch and the rest stay uncached."""
+    msgs, order = [], {}
+    for m, wanted in want.items():
+        order[m] = sorted(wanted)  # fetch_ranges' order: by offset; a repeated key keeps the later message
+        msgs += [(s, e, (m, i)) for i, (s, e, _) in enumerate(order[m])]
+    groups = coalesce(msgs)
+    with _stats_lock:
+        STATS["ec_msgs"] += len(msgs)
+        STATS["ec_groups"] += len(groups)
+        STATS["ec_msg_bytes"] += sum(e - s + 1 for s, e, _ in msgs)
+        STATS["ec_group_bytes"] += sum(g[1] - g[0] + 1 for g in groups)
+    futs = {pool.submit(fetch_group, url, g, grid): g for g in groups}
+    decoded, failed, why = {}, set(), None
+    for f in as_completed(futs):
+        g = futs[f]
+        try:
+            decoded.update(f.result())
+        except Missing:
+            for other in futs:
+                other.cancel()  # not started yet: drop; running ones finish and are discarded
+            raise
+        except Exception as e:  # noqa: BLE001  only this request's members are lost
+            failed.update(tag[0] for _, _, tag in g[2])
+            why = why or f"{type(e).__name__}: {e}"
+    out = {}
+    for m, wanted in order.items():
+        if m in failed:
+            continue
+        fields = {}
+        try:
+            for i, (_, _, key) in enumerate(wanted):
+                fields[key] = decoded[(m, i)].result()
+        except Exception as e:  # noqa: BLE001  a message that will not decode fails its member only
+            failed.add(m)
+            why = why or f"decode: {type(e).__name__}: {e}"
+            continue
+        out[m] = fields
+    if failed:
+        raise PartialFetch(out, sorted(failed, key=lambda x: (len(x), x)), why)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -604,10 +742,13 @@ def download_all(tasks, ncep_workers=24, ec_workers=8, log=print):
     """tasks: list of (model, init, fh). Downloads everything not already cached."""
     todo = [t for t in tasks if not is_cached(*t)]
     log(f"{len(tasks)} model-steps requested, {len(tasks) - len(todo)} cached, {len(todo)} to fetch")
+    log(f"ECMWF: {ec_workers} request threads, " + (
+        f"merged ranges (gap <= {EC_MERGE_GAP / 1e6:g} MB, <= {EC_MERGE_MAX / 1e6:g} MB per request, decode backlog "
+        f"{EC_DECODE_BACKLOG})" if EC_MERGE else "one request per member's run of messages (POGS_EC_MERGE=0)"))
     t0 = time.time()
     ncep_pool = ThreadPoolExecutor(ncep_workers)
-    ec_pool = ThreadPoolExecutor(ec_workers)
-    ec_member_pool = ThreadPoolExecutor(ec_workers)
+    ec_pool = ThreadPoolExecutor(ec_workers)  # one thread per (set, init, step) file: index read, plan, collect
+    ec_member_pool = ThreadPoolExecutor(ec_workers)  # the byte-range requests (merged path) / member jobs (old path)
     futs = {}
     for model, init, fh in todo:
         if model == "gfs":
@@ -663,6 +804,9 @@ def download_all(tasks, ncep_workers=24, ec_workers=8, log=print):
         except Missing as e:
             _mark_missing(model, init, fh, e)
             log(f"  missing: {model} {init:%Y%m%d%H} f{fh:03d} ({e})")
+        except PartialFetch as e:  # save the complete members; the failed ones stay uncached for a rerun
+            _save(model, init, fh, e.done)
+            log(f"  FAILED: {model} {init:%Y%m%d%H} f{fh:03d} ({len(e.done)} members saved): {e}")
         except Exception as e:  # keep going; a rerun retries anything not cached
             log(f"  FAILED: {model} {init:%Y%m%d%H} f{fh:03d} {mem or ''}: {e}")
         if done % 50 == 0 or done == len(futs):
@@ -671,4 +815,8 @@ def download_all(tasks, ncep_workers=24, ec_workers=8, log=print):
                 f"{STATS['bytes'] / 1e6 / max(el, 1):.1f} MB/s  retries={STATS['retries']}  {el / 60:.1f} min")
     for p in (ncep_pool, ec_pool, ec_member_pool):
         p.shutdown()
+    if STATS["ec_msgs"]:
+        log(f"  ECMWF merged ranges: {STATS['ec_msgs']} messages in {STATS['ec_groups']} requests, "
+            f"{STATS['ec_group_bytes'] / 1e9:.2f} GB requested for {STATS['ec_msg_bytes'] / 1e9:.2f} GB of messages "
+            f"(+{100 * (STATS['ec_group_bytes'] / max(STATS['ec_msg_bytes'], 1) - 1):.0f}% gap bytes)")
     return time.time() - t0
