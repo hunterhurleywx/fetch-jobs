@@ -92,8 +92,7 @@ def score_pool(model, inits, valid):
                 sc = {"current": scoring.score_current(ing, fh), "v2": v2, "v3": scoring.score_v3(ing, fh, dz12), "v2h": v2h}
                 sc.update(scoring.hazard_scores(ing, f, sc["v2"], dz12, hslc=hs))
                 for s in SCHEMES:
-                    if s not in EXTRA:  # extra schemes keep no per-valid-time member fields (memory)
-                        out[s]["vt"][v].append(sc[s])
+                    out[s]["vt"][v].append(sc[s])  # v2h / windh too: the window maps use them (Hunter 2 Dec)
                     per_vt[s].append(sc[s])
                 if v == v00:
                     for k in DIAG_KEYS:
@@ -138,7 +137,7 @@ def compute(conv_day, leads, log=print):
                 by_model[s]["day"][model] = d
                 res[f"n|{s}|{lead}|{model}"] = np.array(len(out[s]["day"]))
                 for v in valid:
-                    by_model[s]["vt"][v][model] = None if s in EXTRA else combine(out[s]["vt"][v], s, model)
+                    by_model[s]["vt"][v][model] = combine(out[s]["vt"][v], s, model)
                 for i in cyc_inits:
                     by_model[s]["cyc"][i][model] = combine(out[s]["cyc"].get(i, []), s, model)
             log(f"  {model:5s} {len(out['v2']['day']):4d} member-runs  {time.time() - t0:5.1f}s")
@@ -151,7 +150,7 @@ def compute(conv_day, leads, log=print):
                 if b is not None:
                     res[f"{s}|{lead}|blend|{tag}"] = b
             put("day", by_model[s]["day"])
-            for v in ([] if s in EXTRA else valid):
+            for v in valid:
                 put(f"vt{v:%Y%m%d%H}", by_model[s]["vt"][v])
             for i in cyc_inits:
                 put(f"cyc{i:%Y%m%d%H}", by_model[s]["cyc"][i])

@@ -173,11 +173,17 @@ def main():
     W = np.cos(np.deg2rad(plots.LAT2))
     base = scoring.weights(L)
     P = {}
+    # LOW-CAPE / HIGH-SHEAR handling is automatic (Hunter 2 Dec 2026): the overall and wind environments use the
+    # HSLC-aware schemes (scoring.hslc_raise: raises only low-CAPE, strongly forced, sheared cells; never lowers),
+    # whenever the case has them. POGS_HSLC=0 falls back to the old index.
+    hs_on = os.environ.get("POGS_HSLC", "1") != "0" and any(k.startswith(f"v2h|{L}|") for k in res.files)
+    SEV, WIND = ("v2h", "windh") if hs_on else ("v2", "wind")
+    print(f"index: {'low-CAPE-aware (v2h / windh)' if hs_on else 'v2 / wind'}")
     for m in ("gfs", "gefs", "hres", "eps", "nam12", "rrfs", "nam", "hrrr", "rap", "refs"):
         if f"{L}__{m}__p_model" not in z.files or m in a.exclude or m in RETIRED:  # retired: NAM 3 km / NAM 12 km
             continue
         lay = [z[f"{L}__{m}__{k}"] for k in ("p_model", "p_lift", "sustain")]
-        ks = sorted(k for k in res.files if k.startswith(f"v2|{L}|{m}|cyc"))
+        ks = sorted(k for k in res.files if k.startswith(f"{SEV}|{L}|{m}|cyc"))
         if m not in ("nam12", "rrfs", "nam", "hrrr", "rap", "refs"):  # globals: the pool's newest POOL_CYCLES (a --pool-end run adds newer cycles)
             ks = ks[-POOL_CYCLES:]
         if a.mode == "track" and m == "rap":  # RAP only "gets its act together" from the 03Z day-before run (Hunter)
@@ -258,7 +264,7 @@ def main():
         print()
         print(f"hazards (consistency-weighted)  any-severe on the 14-case fit: max {np.where(us, p_sev, 0).max():.1f}%")
         for hz, nm in (("tor", "Tornado"), ("hail", "Hail"), ("wind", "Wind")):
-            raw[hz] = wblend(hz)
+            raw[hz] = wblend(WIND if hz == "wind" else hz)
             p = np.where(us, np.minimum(ch.calibrated(raw[hz], hcal[hz]), p_sev), 0)
             i, j = np.unravel_index(np.argmax(p), p.shape)
             print(f"  {hz:5s} max {p.max():5.1f}% at {plots.LAT2[i, j]:.1f}N {plots.LON2[i, j]:.1f}  OKC {at(p, 35.5, -97.5):4.1f}  "
