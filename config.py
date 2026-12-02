@@ -231,6 +231,17 @@ def fh_available(model, init, fh):
     raise ValueError(model)
 
 
+# Days 2-1 blend is regional only, so the EPS / GEFS members (by far the biggest download: their upper air is ~2/3
+# of a case's bytes) are not fetched or scored there (Hunter 2 Dec 2026). POGS_D21_ENS=1 brings them back (tests).
+ENS_BASES = ("gefs", "eps")
+
+
+def ens_skipped(model, lead):
+    """True when this model (or one of its sets, e.g. eps_pl / gefs_x) is an ensemble skipped at this lead."""
+    base = model.split("_")[0]
+    return base in ENS_BASES and lead <= 2 and os.environ.get("POGS_D21_ENS", "") != "1"
+
+
 def case_setup(conv_day, leads=(7, 6, 5)):
     """Valid times and SPC-numbered run pools for a convective day.
 

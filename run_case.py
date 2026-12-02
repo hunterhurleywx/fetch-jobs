@@ -11,7 +11,7 @@ from datetime import datetime
 
 import numpy as np
 
-from config import (CAM_MODELS, CASES_DIR, EC_CIN, EPS_MEMBERS, GEFS_MEMBERS, MODELS, REFS_MEMBERS, SRH_MODE, UA_SET, cam_pools,
+from config import (CAM_MODELS, CASES_DIR, EC_CIN, EPS_MEMBERS, GEFS_MEMBERS, MODELS, REFS_MEMBERS, SRH_MODE, UA_SET, cam_pools, ens_skipped,
                     case_setup, fh_available)
 import fetch
 from fetch import cache_path
@@ -124,6 +124,8 @@ def compute(conv_day, leads, log=print):
         cyc_inits = sorted(set(inits) | {i for runs in cams.values() for i in runs})
         by_model = {s: {"day": {}, "vt": {v: {} for v in valid}, "cyc": {i: {} for i in cyc_inits}} for s in SCHEMES}
         for model in MODELS + [m for m in CAM_MODELS if m in cams]:
+            if ens_skipped(model, lead):  # Days 2-1: EPS / GEFS not downloaded (regional-only blend)
+                continue
             t0 = time.time()
             minits = cams.get(model, inits)
             out, diag = score_pool(model, minits, valid)

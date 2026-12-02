@@ -35,7 +35,7 @@ from scipy.ndimage import maximum_filter
 
 import run_case
 import scoring
-from config import CAM_MODELS, CASES_DIR, EC_CIN, GRID_LATS, MODELS, cam_pools, case_setup, fh_available
+from config import CAM_MODELS, CASES_DIR, EC_CIN, GRID_LATS, MODELS, cam_pools, case_setup, ens_skipped, fh_available
 import fetch
 from fetch import cache_path
 
@@ -201,6 +201,8 @@ def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=Non
     windows = {n: (valid[a], valid[b]) for n, (a, b) in WINDOWS.items()}
     out, wacc = {}, {n: {} for n in windows}
     for m in MODELS + [c for c in CAM_MODELS if c in cams]:
+        if lead is not None and ens_skipped(m, lead):  # Days 2-1: no EPS / GEFS
+            continue
         acc = [[], [], []]
         acc_uh, n_ok = [], 0
         wa = {n: ([], []) for n in windows}

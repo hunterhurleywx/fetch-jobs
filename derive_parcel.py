@@ -21,7 +21,7 @@ import numpy as np
 
 import coarse_parcel as cp
 import fetch
-from config import EPS_MEMBERS, case_setup, fh_available
+from config import EPS_MEMBERS, case_setup, fh_available, ens_skipped
 
 KEYS = {"ml_cin": "cin90", "ml_cape": "mlcape90", "bl6_cape": "bpcape"}
 
@@ -61,7 +61,8 @@ def main():
     inits = sorted({i for p in pools.values() for i in p})
     tasks = []
     for model, mems in (("hres", ["det"]), ("eps", EPS_MEMBERS)):
-        for init in inits:
+        minits = sorted({i for L, q in pools.items() if not ens_skipped(model, L) for i in q})  # Days 2-1: no EPS/GEFS
+        for init in minits:
             for v in valid:
                 fh = int((v - init).total_seconds() // 3600)
                 if not fh_available(model, init, fh):

@@ -21,7 +21,7 @@ from datetime import datetime
 import numpy as np
 
 import run_case as rc
-from config import CASES_DIR, case_setup, fh_available
+from config import CASES_DIR, case_setup, fh_available, ens_skipped
 
 VARS = ["u10", "v10", "u850", "v850", "u700", "v700", "u500", "v500", "u300", "v300",
         "t850", "t700", "t500", "t2m", "td2m", "z500"]
@@ -73,7 +73,8 @@ def main():
     inits = sorted({i for p in pools.values() for i in p})
     save = {}
     for model in ("gfs", "gefs", "hres", "eps"):
-        for init in inits:
+        minits = sorted({i for L, q in pools.items() if not ens_skipped(model, L) for i in q})  # Days 2-1: no EPS/GEFS
+        for init in minits:
             for v in valid:
                 fh = int((v - init).total_seconds() // 3600)
                 if not fh_available(model, init, fh):

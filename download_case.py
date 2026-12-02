@@ -7,7 +7,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 
-from config import CACHE_DIR, CAM_MODELS, MODELS, cam_pools, case_setup, fh_available
+from config import CACHE_DIR, CAM_MODELS, MODELS, cam_pools, case_setup, ens_skipped, fh_available
 import fetch
 
 
@@ -21,8 +21,9 @@ def case_tasks(conv_day, leads, models):
         if base in CAM_MODELS:  # CAMs: their own Day 2-1 run pools; storm signal hourly
             cinits = sorted({i for L in leads for i in cam_pools(conv_day, L).get(base, [])})
             times = hourly if model.endswith("_ci") or model == "hrrr_sfc" else valid
-        else:
-            cinits, times = inits, valid
+        else:  # globals: every lead's pool, except leads where the ensembles are skipped (Days 2-1)
+            cinits = sorted({i for L, p in pools.items() if not ens_skipped(base, L) for i in p})
+            times = valid
         for init in cinits:
             for v in times:
                 fh = int((v - init).total_seconds() // 3600)
