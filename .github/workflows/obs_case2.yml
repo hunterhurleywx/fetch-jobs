@@ -1,0 +1,90 @@
+name: obs-case2
+run-name: obs-case2 ${{ inputs.date }}
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Convective day YYYY-MM-DD"
+        required: true
+        default: "2026-11-29"
+env:
+  PIP_PKGS: numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf h5py
+jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        src: [rap, hrrr06, hrrr12, hrrr15, hrrr18, rrfs06, rrfs12, rrfs18]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - run: |
+          mkdir -p prof
+          python -u obs_case2.py profiles --src ${{ matrix.src }} --date ${{ inputs.date }} --out prof 2>&1 | tee prof/log_${{ matrix.src }}.txt || true
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prof-${{ matrix.src }}
+          path: prof
+          retention-days: 3
+  parts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rtmaru, sat, mrms]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - run: |
+          mkdir -p part
+          python -u obs_case2.py ${{ matrix.part }} --date ${{ inputs.date }} --out part 2>&1 | tee part/log_${{ matrix.part }}.txt || true
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ matrix.part }}
+          path: part
+          retention-days: 3
+  final:
+    needs: [profiles, parts]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prof-*
+          path: prof
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: obs2_out
+          merge-multiple: true
+      - run: |
+          python -u obs_case2.py final --date ${{ inputs.date }} --prof prof --out obs2_out 2>&1 | tee obs2_out/log_final.txt || true
+          cp prof/log_*.txt obs2_out/ || true
+          du -sh obs2_out; ls -la obs2_out
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: obs2-${{ inputs.date }}
+          path: obs2_out
+          retention-days: 30
