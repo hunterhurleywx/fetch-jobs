@@ -673,7 +673,7 @@ def plot_timeline(PROF, PAR):
     for (m, run, v, pt), prm in PAR.items():
         if pt != "TOR_MEAN" or m == "RAOB":
             continue
-        series.setdefault((m, run), []).append((datetime.strptime(v, "%Y-%m-%dT%HZ"), prm))
+        series.setdefault((m, run), []).append((datetime.strptime(v, "%Y-%m-%dT%HZ").replace(tzinfo=timezone.utc), prm))
     fig, axs = plt.subplots(3, 3, figsize=(18, 12), sharex=True)
     for ax, (k, title) in zip(axs.ravel(), flds):
         for (m, run), lst in sorted(series.items()):
