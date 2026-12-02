@@ -132,7 +132,7 @@ def set_profile(name):
 #          CIN gate = the live ramp(200 + CIN, 0, 150) (1 where the model has no CIN)
 #   env' = (1 - wL) env + wL max(env, 0.35 E_h)      applied to the raw (pre-smoothing) v2 and wind fields, then the
 #          same 100 km smoothing; the smoothing kernel is positive, so env' >= env everywhere.
-HSLC = dict(cape=(250.0, 750.0), shear=(15.0, 30.0), omega=(0.05, 0.40), q2=(5.0, 7.0), share=0.35)
+HSLC = dict(cape=(250.0, 750.0), shear=(15.0, 30.0), omega=(0.05, 0.40), q2=(5.0, 7.0), share=0.80)  # share 0.35 -> 0.80 (Hunter 2 Dec: low-CAPE strong forcing must be able to compete; 0.35 sat below the live index ~0.45-0.65)
 
 
 def hslc_terms(ing):
