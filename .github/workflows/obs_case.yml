@@ -1,0 +1,50 @@
+name: obs-case
+run-name: obs-case ${{ inputs.date }} (${{ inputs.parts }})
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Convective day YYYY-MM-DD (12Z-12Z)"
+        required: true
+        default: "2026-11-29"
+      region:
+        description: "Map region W,E,S,N"
+        default: "-95,-82,30,40"
+      hours:
+        description: "Station-plot hours UTC (hours < 12 = next day)"
+        default: "12 15 18 21 00"
+      core:
+        description: "Our Day 1 core lat,lon (reference point)"
+        default: "32.0,-87.0"
+      parts:
+        description: "all or comma list of raob,rtma,rap,sfc,hrrr,combo,goes,mrms"
+        default: "all"
+jobs:
+  obs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf
+      - name: Observation diagnosis (obs_case.py)
+        continue-on-error: true
+        env:
+          POGS_OBS_OUT: ${{ github.workspace }}/obs_out
+        run: |
+          set -o pipefail
+          python -u obs_case.py --date "${{ inputs.date }}" --region="${{ inputs.region }}" --hours "${{ inputs.hours }}" --core="${{ inputs.core }}" --parts "${{ inputs.parts }}" 2>&1 | tee obs_log.txt
+      - name: Keep the log with the outputs
+        if: always()
+        run: |
+          mkdir -p obs_out
+          cp obs_log.txt obs_out/ || true
+          du -sh obs_out; ls -la obs_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: obs-case-${{ inputs.date }}
+          path: obs_out
+          retention-days: 30
