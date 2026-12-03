@@ -17,7 +17,7 @@ from config import (CACHE_DIR, EC_FIELDS, EC_FIELDS_EPS, EC_SND_FIELDS, EPS_MEMB
                     SND_LATS, SND_LONS, GFS_X_FIELDS, GEFS_X_FIELDS_A, GEFS_X_FIELDS_B, EC_X_FIELDS, EC_Z_FIELDS,
                     NCEP_UA_FIELDS, EC_UA_FIELDS, NAM12_X_FIELDS, GEFS_PL_FIELDS_A, GEFS_PL_FIELDS_B, EC_PL_FIELDS,
                     OPTIONAL_X, CAM_FIELDS, CAM_CI_FIELDS, CAM_SRH_FIELDS, CAM_OPTIONAL, CAM_MAX_KEYS, RRFS_2D_KEYS, REFS_MEMBERS,
-                    CAM_CD_FIELDS, CAM_CD_OPTIONAL,
+                    CAM_CD_FIELDS, CAM_CD_OPTIONAL, CAM_LR_FIELDS,
                     ADD_FIELDS, ADD_MAX_VARS, add_key)
 
 GRIDS = {"main": (GRID_LATS, GRID_LONS), "snd": (SND_LATS, SND_LONS)}
@@ -533,6 +533,8 @@ def get_refs_member(model, init, fh, mem):
         groups = [(REFS_URL("2dfld", init, fh, mem), CAM_SRH_FIELDS)]
     elif model == "refs_cd":  # cam_diag extras: 2 m T / Td (members carry no MUCAPE)
         groups = [(REFS_URL("2dfld", init, fh, mem), CAM_CD_FIELDS)]
+    elif model == "refs_lr":  # cam_diag lapse-rate extras: 850 mb T / Z (prslev)
+        groups = [(REFS_URL("prslev", init, fh, mem), CAM_LR_FIELDS)]
     else:
         groups = [(REFS_URL("2dfld", init, fh, mem), REFS_2D), (REFS_URL("prslev", init, fh, mem), REFS_PRS)]
     fields = {}
@@ -556,11 +558,15 @@ def get_cam(model, init, fh):
         url = RRFS_2D_URL(init, fh) if base == "rrfs" else CAM_URL[base](init, fh)
         wanted = cam_ranges(http_get(url + ".idx").decode(), CAM_SRH_FIELDS, fh, {"srh1"} if base == "nam12" else set())
         return {"det": {key: _decode_cam(http_get(url, (s, e)), False, sub) for s, e, (key, sub) in wanted}}
-    base, ci = model.replace("_ci", "").replace("_x", "").replace("_cd", ""), model.endswith("_ci")
+    base, ci = model.replace("_ci", "").replace("_x", "").replace("_cd", "").replace("_lr", ""), model.endswith("_ci")
     cd = model.endswith("_cd")
-    spec = CAM_CI_FIELDS if ci else (NAM12_X_FIELDS if model == "nam12_x" else CAM_CD_FIELDS if cd else CAM_FIELDS)
+    lr = model.endswith("_lr")
+    spec = CAM_CI_FIELDS if ci else (NAM12_X_FIELDS if model == "nam12_x" else CAM_CD_FIELDS if cd else
+                                     CAM_LR_FIELDS if lr else CAM_FIELDS)
     optional = CAM_OPTIONAL | ({"cape90", "cin90"} if base == "nam12" else set())  # NAM 12 km: 180-0 mb CAPE/CIN only
-    if cd:  # one file per hour (RRFS: 2dfld)
+    if lr:  # cam_diag lapse-rate extras: 850 mb T / Z, one file per hour (RRFS: prslev)
+        groups = [(CAM_URL[base](init, fh), spec)]
+    elif cd:  # one file per hour (RRFS: 2dfld)
         optional = optional | CAM_CD_OPTIONAL
         groups = [(RRFS_2D_URL(init, fh) if base == "rrfs" else CAM_URL[base](init, fh), spec)]
     elif base == "rrfs":  # REFC / UH and the surface-based fields live in the 2dfld file; no VVEL, DZDT instead
@@ -580,7 +586,7 @@ def get_cam(model, init, fh):
             b, use_max = blobs[(s, e)], key in CAM_MAX_KEYS
             fields[key] = (DECODE_POOL.submit(_decode_cam, b, use_max, sub).result() if DECODE_POOL is not None
                            else _decode_cam(b, use_max, sub))
-    if base == "rrfs" and not ci and not cd:  # omega = -rho g w, rho = p / (Rd T)
+    if base == "rrfs" and not ci and not cd and not lr:  # omega = -rho g w, rho = p / (Rd T)
         for lev in (500, 700):
             fields[f"w{lev}"] = (-(lev * 100.0) / (287.04 * fields[f"t{lev}"]) * 9.81 * fields[f"w{lev}"]).astype(np.float32)
     return {"det": fields}
@@ -724,7 +730,7 @@ def is_cached(model, init, fh):
     members = {"gefs": GEFS_MEMBERS, "eps": EPS_MEMBERS, "gefs_x": GEFS_MEMBERS,
                "eps_x": EPS_MEMBERS, "eps_z": EPS_MEMBERS, "gefs_ua": GEFS_MEMBERS, "eps_ua": EPS_MEMBERS, "gefs_pl": GEFS_MEMBERS, "eps_pl": EPS_MEMBERS,
                "gefs_add": GEFS_MEMBERS, "eps_add": EPS_MEMBERS, "eps_pcl": EPS_MEMBERS,
-               "refs": REFS_MEMBERS, "refs_ci": REFS_MEMBERS, "refs_srh": REFS_MEMBERS, "refs_cd": REFS_MEMBERS}.get(model, ["det"])
+               "refs": REFS_MEMBERS, "refs_ci": REFS_MEMBERS, "refs_srh": REFS_MEMBERS, "refs_cd": REFS_MEMBERS, "refs_lr": REFS_MEMBERS}.get(model, ["det"])
     if os.path.exists(missing_marker(model, init, fh)):
         return True
     return all(os.path.exists(cache_path(model, init, fh, m)) for m in members)
@@ -792,11 +798,11 @@ def download_all(tasks, ncep_workers=24, ec_workers=8, log=print):
             # deterministic: get_add returns a flat field dict, so it is saved as member "det" (31 Oct fix: these were
             # passed to _save ungrouped and every one failed, silently, since the add-on pass is continue-on-error)
             futs[ncep_pool.submit(get_add, model, init, fh)] = (model, init, fh, "det")
-        elif model in ("refs", "refs_ci", "refs_srh", "refs_cd"):
+        elif model in ("refs", "refs_ci", "refs_srh", "refs_cd", "refs_lr"):
             for m in REFS_MEMBERS:
                 if not os.path.exists(cache_path(model, init, fh, m)):
                     futs[ncep_pool.submit(get_refs_member, model, init, fh, m)] = (model, init, fh, m)
-        elif model.replace("_ci", "").replace("_srh", "").replace("_cd", "") in CAM_URL or model == "nam12_x":
+        elif model.replace("_ci", "").replace("_srh", "").replace("_cd", "").replace("_lr", "") in CAM_URL or model == "nam12_x":
             futs[ncep_pool.submit(get_cam, model, init, fh)] = (model, init, fh, None)
         else:
             futs[ec_pool.submit(get_ecmwf, init, fh, model, ec_member_pool)] = (model, init, fh, None)

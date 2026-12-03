@@ -8,7 +8,8 @@ override honoured); valid times = case_setup (12Z-12Z every 3 h). It reads only 
 - main CAM set (<model>): CAPE/CIN, winds 10 m / 850 / 500 hPa, T and Z at 700 / 500 hPa, q2, PWAT, omega 500 / 700,
   RH 700 / 500 (REFS members: surface-based CAPE/CIN, no omega of their own);
 - <model>_cd (config.CAM_CD_FIELDS, fetched by the same step just before this script): 2 m T / Td, MUCAPE;
-- <model>_ci (hourly REFC / UH 2-5 km), <model>_srh (native 0-1 / 0-3 km SRH) when cached.
+- <model>_ci (hourly REFC / UH 2-5 km), <model>_srh (native 0-1 / 0-3 km SRH) when cached;
+- <model>_lr (config.CAM_LR_FIELDS, same step): 850 hPa T and Z for the layer lapse rates (3 Dec 2026, research/74).
 
 It writes cases/<date>/output/cam_diag.npz (float16; readers must cast to float64 before averaging), keyed
 "<model>|<init YYYYMMDDHH>|<valid YYYYMMDDHH>|<field>" exactly like upper_diag.npz, plus "|n" (members averaged):
@@ -21,6 +22,9 @@ It writes cases/<date>/output/cam_diag.npz (float16; readers must cast to float6
   refc (dBZ) uh25 (m2/s2): max over the hourly fields of the 3 h ending at the valid time (REFS: member mean of that)
   derived: lcl (m, 125 m per C of 2 m dewpoint depression), shr850 / shr500 (|V850 - V10|, |V500 - V10|, m/s),
            lr75 (700-500 hPa lapse rate, C/km), lr_sfc700 (2 m to 700 hPa over the true depth z700 - terrain, C/km)
+  t850 (K) z850 (m) and, from them (scoring.lapse_layers, C/km over the true depth; Hunter 3 Dec 2026):
+           lr_sfc850 (2 m to 850 hPa; NaN where 850 hPa is < 200 m above the terrain, i.e. surface pressure below
+           ~870 hPa), lr_850700 (NaN where 850 hPa is below ground), lr_700500 (= lr75 without its 0.5 km depth floor)
 """
 import argparse
 import os
@@ -57,6 +61,9 @@ def member_fields(model, init, fh, mem, ci_hours):
             out["td2m"] = x["d2m"] - 273.15
         if "mucape" in x:
             out["mu"] = x["mucape"]
+    lr = rc.load(f"{model}_lr", init, fh, mem)  # 850 hPa T / Z (lapse-rate layers)
+    if lr is not None:
+        out.update({k: lr[k] for k in ("t850", "z850") if k in lr})
     s = rc.load(f"{model}_srh", init, fh, mem)
     if s is not None:
         out.update({k: s[k] for k in ("srh1", "srh3") if k in s})
@@ -80,6 +87,9 @@ def member_fields(model, init, fh, mem, ci_hours):
     if "t2m" in out and "t700" in out and "z700" in out:
         depth = (out["z700"] - scoring.orography()) / 1000.0  # km; under ~0.5 km (high terrain) is meaningless
         out["lr_sfc700"] = np.where(depth > 0.5, (out["t2m"] + 273.15 - out["t700"]) / np.maximum(depth, 0.5), np.nan)
+    if all(k in out for k in ("t2m", "t850", "t700", "t500")):  # CAM sets carry no surface pressure: static terrain
+        out.update(scoring.lapse_layers(out["t2m"] + 273.15, out["t850"], out["t700"], out["t500"],
+                                        out.get("z850"), out.get("z700"), out.get("z500")))
     return out
 
 

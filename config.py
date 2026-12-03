@@ -174,6 +174,11 @@ CAM_MAX_KEYS = {"refc", "uh25"}
 CAM_CD_FIELDS = {"t2m": ("TMP", "2 m above ground", "inst"), "d2m": ("DPT", "2 m above ground", "inst"),
                  "mucape": ("CAPE", "255-0 mb above ground", "inst")}
 CAM_CD_OPTIONAL = {"mucape"}
+# CAM lapse-rate extras (Hunter 3 Dec 2026: sfc-850 / 850-700 / 700-500 mb layers; research/74_bugfix_cam_coverage_weights),
+# cached as <model>_lr after scoring and read by cam_diag.py only. Own set (not _cd) so cases whose _cd set is already
+# in R2 still get them. Sizes from the 2 Dec 12Z f024 .idx, per forecast hour: HRRR wrfprs 1.32 MB, RAP awp130 0.09 MB,
+# RRFS prslev 2.59 MB, REFS prslev 2.54 MB per member (12.7 MB for 5) = about 8 / 7 / 11 / 11 % of the main CAM set.
+CAM_LR_FIELDS = {"t850": ("TMP", "850 mb", "inst"), "z850": ("HGT", "850 mb", "inst")}
 # NAM 12 km is a global-type model (parameterized convection; Hunter 30 Oct 2026): its storm signal is convective
 # precip (3-h ACPCP buckets) plus mid-level RH, cached as "nam12_x", not simulated reflectivity
 NAM12_X_FIELDS = {"acpcpb": ("ACPCP", "surface", "acc3"), "rh700": ("RH", "700 mb", "inst"), "rh500": ("RH", "500 mb", "inst")}
@@ -221,7 +226,7 @@ def fh_available(model, init, fh):
     """Whether a model run has output at forecast hour fh."""
     if fh <= 0:
         return False
-    model = model.replace("_snd", "").replace("_x", "").replace("_z", "").replace("_ci", "").replace("_ua", "").replace("_pl", "").replace("_add", "").replace("_sfc", "").replace("_pcl", "").replace("_srh", "").replace("_cd", "")
+    model = model.replace("_snd", "").replace("_x", "").replace("_z", "").replace("_ci", "").replace("_ua", "").replace("_pl", "").replace("_add", "").replace("_sfc", "").replace("_pcl", "").replace("_srh", "").replace("_cd", "").replace("_lr", "")
     if model == "hrrr":
         return fh <= 18 or (init.hour % 6 == 0 and fh <= 48)
     if model == "nam":

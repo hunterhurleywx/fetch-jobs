@@ -10,7 +10,10 @@ It writes cases/<date>/output/upper_diag.npz (float16), keyed "<model>|<cycle YY
 - u/v at 10 m, 850, 700, 500 and 300 hPa;
 - t at 850, 700 and 500 hPa;
 - t2m and td2m (deg C);
-- z500.
+- z500;
+- lr_sfc850, lr_850700, lr_700500: layer lapse rates (C/km) over the true depth (scoring.lapse_layers: heights where
+  the set has them, surface pressure / terrain for the surface layer; NaN where the layer is below ground). Added 3 Dec
+  2026 for the training table (Hunter; research/74_bugfix_cam_coverage_weights); nothing scores on them.
 
 Maps and boundary-relative diagnostics are drawn locally from this file (plot_upper.py).
 """
@@ -21,6 +24,7 @@ from datetime import datetime
 import numpy as np
 
 import run_case as rc
+import scoring
 from config import CASES_DIR, case_setup, fh_available, ens_skipped
 
 VARS = ["u10", "v10", "u850", "v850", "u700", "v700", "u500", "v500", "u300", "v300",
@@ -40,6 +44,15 @@ def td_from_q(q, p_pa):
     return 243.12 * g / (17.62 - g)
 
 
+def lapse(s, sp=None):
+    """The three layer lapse rates from a set with t/z at 850 / 700 / 500 hPa and t2m (K), or {} if incomplete."""
+    if not all(k in s and s[k] is not None for k in ("t2m", "t850", "t700", "t500")):
+        return {}
+    g = lambda k: s.get(k).astype(np.float64) if s.get(k) is not None else None
+    return scoring.lapse_layers(g("t2m"), g("t850"), g("t700"), g("t500"), g("z850"), g("z700"), g("z500"),
+                                zs=g("zs"), sp=sp if sp is not None else g("sp"))
+
+
 def member_fields(model, init, fh, mem):
     """The common variable set for one member, on the 0.5 deg grid, or None."""
     if model in ("gfs", "hres"):
@@ -48,6 +61,7 @@ def member_fields(model, init, fh, mem):
             return None
         s = {k: v[::2, ::2] for k, v in s.items()}  # 0.25 -> 0.5 deg (same origin)
         out = {k: s.get(k) for k in VARS if k in s}
+        out.update(lapse(s))  # GFS: own terrain zs + sp; HRES: sp
         out["t2m"] = s["t2m"] - 273.15
         out["td2m"] = (s["d2m"] - 273.15) if "d2m" in s else td_from_q(s["q2"], s["sp"])
         out["z500"] = s.get("z500")
@@ -57,6 +71,7 @@ def member_fields(model, init, fh, mem):
     if p is None or m is None:
         return None
     out = {k: p[k] for k in VARS if k in p}
+    out.update(lapse(p, m.get("sp")))  # EPS: sp from the main set; GEFS: none (850 mb vs the static terrain)
     out["u10"], out["v10"] = m["u10"], m["v10"]
     out["t2m"] = p["t2m"] - 273.15
     out["td2m"] = (p["d2m"] - 273.15) if "d2m" in p else td_from_rh(p["t2m"], p["rh2m"])
@@ -79,7 +94,7 @@ def main():
                 fh = int((v - init).total_seconds() // 3600)
                 if not fh_available(model, init, fh):
                     continue
-                acc, n = {}, 0
+                acc, n, cnt = {}, 0, {}
                 for mem in rc.members_of(model):
                     f = member_fields(model, init, fh, mem)
                     if f is None:
@@ -87,10 +102,13 @@ def main():
                     for k, x in f.items():
                         if x is not None:
                             acc[k] = acc.get(k, 0) + np.nan_to_num(x.astype(np.float64))
+                            if k.startswith("lr_"):  # lapse rates: NaN = layer below ground, so average finite values only
+                                cnt[k] = cnt.get(k, 0) + np.isfinite(x)
                     n += 1
                 if n:
                     for k, x in acc.items():
-                        save[f"{model}|{init:%Y%m%d%H}|{v:%Y%m%d%H}|{k}"] = (x / n).astype(np.float16)
+                        mean = np.where(cnt[k] > 0, x / np.maximum(cnt[k], 1), np.nan) if k in cnt else x / n
+                        save[f"{model}|{init:%Y%m%d%H}|{v:%Y%m%d%H}|{k}"] = mean.astype(np.float16)
                     save[f"{model}|{init:%Y%m%d%H}|{v:%Y%m%d%H}|n"] = np.array(n)
         print(f"{model}: {sum(1 for k in save if k.startswith(model + '|') and k.endswith('|n'))} cycle-times", flush=True)
     out = os.path.join(CASES_DIR, a.date, "output", "upper_diag.npz")

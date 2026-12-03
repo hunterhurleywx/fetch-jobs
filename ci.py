@@ -8,6 +8,9 @@ environment score):
               with 18Z-06Z convective precipitation >= 1 mm (GFS/GEFS ACPCP) or total
               precipitation >= 2 mm with CAPE >= 250 J/kg (ECMWF tp; cp is not in open data
               before Oct 2026), within one 0.5-deg grid cell (~55 km).
+              CAMs (hourly REFC): hours a run cannot reach are unknown, filled with the globals' storm start for
+              those 3-h blocks (3 Dec 2026, case 2025-03-14 Day 2; saved: <lead>|<cam>|coverage, |hrs<init>,
+              |p_model_cam = the old layer).
   P_lift   -- physical lift able to start storms: max of synoptic ascent (700/500 hPa w),
               10 m and 850 hPa convergence, times a CIN-removal term (strong ascent can erode
               a cap). Max over the 18-06Z valid times.
@@ -64,12 +67,21 @@ CAM_DBZ = 40.0  # CAM "storm fired": composite reflectivity >= 40 dBZ anywhere i
 CAM_UH = 25.0
 _UH_HITS = {}  # (model, init, mem) -> bool map from the last cam_fired call over the full window
 _UH_LAYER = {}  # (model, init, mem) -> UH-based p_model (3x3 dilated), set by member_layers
+# CAM WINDOW COVERAGE (bug fix 3 Dec 2026, case 2025-03-14 Day 2; research/74_bugfix_cam_coverage_weights): at Day 2 the
+# CAM runs SPC could see (cutoff 00Z of the issue day) end before the 12Z-12Z window does (HRRR 48 h, RAP 51 h, REFS 60 h),
+# so their storm-start layer saw only the first half of the day and read the rest as "no storm": HRRR / RAP p_model 0.00
+# at SPC's Moderate centre while GFS / HRES had 1.00. Now each CAM member-run's hours past its last forecast hour are
+# UNKNOWN, not "no storm": they are filled with the global models' storm-start for exactly those 3-h blocks
+# (p = 1 - (1 - p_cam)(1 - q_globals)). A run that covers the whole window is unchanged.
+_CAM_HOURS = {}  # (model, init, mem) -> valid hours the last cam_fired call could read
+_CAM_COV = {}  # (model, init, mem) -> hours covered over the full window (kept by member_layers)
 
 
 def cam_fired(model, init, valid, mem="det"):
     """Explicit-convection indicator from the hourly 18Z-06Z REFC files (None if too few hours).
-    Also records the UH >= CAM_UH indicator for the same hours in _UH_HITS (if the files carry uh25)."""
-    hits, uh, n = None, None, 0
+    Also records the UH >= CAM_UH indicator for the same hours in _UH_HITS (if the files carry uh25)
+    and the hours actually read in _CAM_HOURS (window coverage)."""
+    hits, uh, n, hrs = None, None, 0, []
     t, end = valid[0], valid[-1]
     while t <= end:
         fh = int((t - init).total_seconds() // 3600)
@@ -81,9 +93,38 @@ def cam_fired(model, init, valid, mem="det"):
                 u = np.nan_to_num(r["uh25"], nan=0) >= CAM_UH
                 uh = u if uh is None else (uh | u)
             n += 1
+            hrs.append(t)
         t += timedelta(hours=1)
     _UH_HITS[(model, init, mem)] = uh if n >= 3 else None
+    _CAM_HOURS[(model, init, mem)] = hrs
     return hits if n >= 3 else None
+
+
+def window_hours(valid):
+    """Every hour of the window, valid[0] .. valid[-1] inclusive (the hours cam_fired reads)."""
+    n = int((valid[-1] - valid[0]).total_seconds() // 3600)
+    return [valid[0] + timedelta(hours=k) for k in range(n + 1)]
+
+
+def global_fill(covered, valid, windows, gblk, cache):
+    """Storm-start fill for the hours a CAM run does not cover (bug fix 3 Dec 2026, see _CAM_COV).
+
+    covered: the hours the run could read; windows: window_times(valid); gblk: {global model: [per member-run
+    {block: uint8 p_model}]}. The fill is, per global model, the mean over its member-runs of "fired in ANY of the
+    uncovered 3-h blocks" (union per member, so a storm spanning two blocks is not double counted), then the plain
+    mean over the global models. None when the run covers the whole window (or no global block layers exist)."""
+    unc = set(window_hours(valid)) - set(covered)
+    blocks = tuple(sorted(n for n, (t0, t1) in windows.items() if n != "w0618" and any(t0 < h <= t1 for h in unc)))
+    if not blocks or not gblk:
+        return None
+    if blocks not in cache:
+        per_model = []
+        for runs in gblk.values():
+            u = [np.max([r[b] for b in blocks if b in r], axis=0) for r in runs if any(b in r for b in blocks)]
+            if u:
+                per_model.append(np.mean(u, axis=0))
+        cache[blocks] = np.mean(per_model, axis=0) if per_model else None
+    return cache[blocks]
 
 
 def _fired(model, init, extra, cape_any, t0, t1, cam, valid, mem="det"):
@@ -147,6 +188,7 @@ def member_layers(model, init, mem, valid, windows=None):
         if fired is None:
             return None
         uh_hits = _UH_HITS.get((model, init, mem))  # full window; the block calls below overwrite _UH_HITS
+        _CAM_COV[(model, init, mem)] = list(_CAM_HOURS.get((model, init, mem), []))  # (likewise _CAM_HOURS)
     elif model == "gfs" and "acpcp" in extra[first] and "acpcp" in extra[last]:
         pr = extra[last]["acpcp"] - extra[first]["acpcp"]
         fired = pr >= 1.0
@@ -213,24 +255,44 @@ def window_times(valid):
     return out
 
 
-def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=None):
+def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=None, cov_out=None):
     """cams: {model: [inits]} for the CAMs that join this lead (config.cam_pools).
 
     win_out: optional dict, filled with {name: (per_model {m: (p_model, p_lift)}, blend (p_model, p_lift))}.
-    uh_out: optional dict, filled with {model: UH-based p_model} for CAMs whose files carry uh25 (experimental)."""
+    uh_out: optional dict, filled with {model: UH-based p_model} for CAMs whose files carry uh25 (experimental).
+    cov_out: optional dict, filled per explicit-convection CAM with {"hours": n window hours, "runs": {init: uint8
+    mask of the window hours any member of that run covers}, "p_model_cam": p_model with uncovered hours read as no
+    storm (the pre-fix layer, diagnostics only), "filled": member-runs that got a global fill}."""
     cams = cams or {}
     windows = window_times(valid)
+    hours = window_hours(valid)
     out, wacc = {}, {n: {} for n in windows}
+    gblk, fill_cache = {}, {}  # global models' per member-run 3-h block storm-start (fill for uncovered CAM hours)
     for m in MODELS + [c for c in CAM_MODELS if c in cams]:
         if lead is not None and ens_skipped(m, lead):  # Days 2-1: no EPS / GEFS
             continue
+        cam = m in CAM_MODELS and m != "nam12"
         acc = [[], [], []]
         acc_uh, n_ok = [], 0
+        raw_pm, cov_runs, n_fill = [], {}, 0
         wa = {n: ([], []) for n in windows}
         for init in cams.get(m, inits):
             for mem in run_case.members_of(m):
                 r = member_layers(m, init, mem, valid, windows)
                 if r is not None:
+                    r = list(r)
+                    if m in MODELS and cams:  # keep this member-run's block layers (uint8: small even for EPS)
+                        gblk.setdefault(m, []).append({n: (pm_w >= 0.5).astype(np.uint8) for n, (pm_w, _) in r[3].items()
+                                                       if pm_w is not None and n != "w0618"})
+                    if cam:  # coverage-aware storm start (bug fix 3 Dec 2026, case 2025-03-14 Day 2; see _CAM_COV)
+                        got = set(_CAM_COV.get((m, init, mem), hours))
+                        mask = np.array([h in got for h in hours], np.uint8)
+                        cov_runs[init] = mask if init not in cov_runs else np.maximum(cov_runs[init], mask)
+                        raw_pm.append(r[0])
+                        q = global_fill(got, valid, windows, gblk, fill_cache)
+                        if q is not None:
+                            r[0] = 1.0 - (1.0 - r[0]) * (1.0 - q)
+                            n_fill += 1
                     n_ok += 1
                     if _UH_LAYER.get((m, init, mem)) is not None:
                         acc_uh.append(_UH_LAYER[(m, init, mem)])
@@ -241,6 +303,13 @@ def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=Non
                             wa[n][0].append(pm_w)
                             wa[n][1].append(pl_w)
         out[m] = [np.mean(a, axis=0) if a else None for a in acc]
+        if cam and cov_runs:
+            union = np.max(list(cov_runs.values()), axis=0)
+            print(f"  D{lead} {m}: window coverage {int(union.sum())}/{len(hours)} h (union of runs); per run "
+                  + ", ".join(f"{i:%d/%HZ} {int(c.sum())}" for i, c in sorted(cov_runs.items()))
+                  + f"; {n_fill}/{len(raw_pm)} member-runs filled from the globals ({', '.join(gblk) or 'none'})", flush=True)
+            if cov_out is not None:
+                cov_out[m] = {"hours": len(hours), "runs": cov_runs, "p_model_cam": np.mean(raw_pm, axis=0), "filled": n_fill}
         if uh_out is not None and acc_uh and len(acc_uh) == n_ok:  # only when every member-run had UH
             uh_out[m] = np.mean(acc_uh, axis=0)
         for n in windows:
@@ -288,10 +357,17 @@ def main():
         label = vc.report_mask(rep)
     rows, save = [], {}
     for lead in a.leads:
-        win, uh = {}, {}
-        per_model, (pm, pl, s) = layers_for_lead(pools[lead], valid, lead, cam_pools(conv_day, lead), win, uh)
+        win, uh, cov = {}, {}, {}
+        per_model, (pm, pl, s) = layers_for_lead(pools[lead], valid, lead, cam_pools(conv_day, lead), win, uh, cov)
         for m, puh in uh.items():  # EXPERIMENTAL UH-based storm-start layer (not used by any live product)
             save[f"{lead}|{m}|p_model_uh"] = puh
+        for m, c in cov.items():  # CAM window coverage (bug fix 3 Dec 2026; consistency_blend scales CAM weights by it)
+            union = np.max(list(c["runs"].values()), axis=0)
+            save[f"{lead}|{m}|coverage"] = np.float64(union.sum() / c["hours"])
+            for i, mask in c["runs"].items():
+                save[f"{lead}|{m}|hrs{i:%Y%m%d%H}"] = mask  # uint8 per window hour: covered by this run
+            if c["filled"]:
+                save[f"{lead}|{m}|p_model_cam"] = c["p_model_cam"]  # pre-fix layer (uncovered hours = no storm)
         env = res[f"{a.env}|{lead}|blend|day"]
         p_ci, fin = finals(env, pm, pl, s)
         save.update({f"{lead}|p_model": pm, f"{lead}|p_lift": pl, f"{lead}|sustain": s, f"{lead}|p_ci": p_ci})

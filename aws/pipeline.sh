@@ -16,7 +16,7 @@ UA_MODELS="gfs_snd hres_snd gefs_pl eps_pl"
 ADD_MODELS="gfs_add gefs_add hres_add hrrr_add rap_add hrrr_sfc"
 EPS_ADD="eps_add"
 PCL_MODELS="hres_pcl eps_pcl"
-CD_MODELS="hrrr_cd rap_cd rrfs_cd refs_cd nam_cd nam12_cd"  # cam_diag extras (2 m T/Td, MUCAPE); NAM sets only on vanilla reruns
+CD_MODELS="hrrr_cd rap_cd rrfs_cd refs_cd nam_cd nam12_cd hrrr_lr rap_lr rrfs_lr refs_lr nam_lr nam12_lr"  # cam_diag extras (2 m T/Td, MUCAPE; _lr: 850 mb T/Z for lapse rates, research/74); NAM sets only on vanilla reruns
 export POGS_CAM_RUNS="${CAM_RUNS:-}" POGS_EC_CIN="${EC_CIN:-1}"
 ADD=""; [ "${ADDONS:-1}" != "0" ] && ADD="$ADD_MODELS $EPS_ADD"
 FAILED=0

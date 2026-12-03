@@ -53,20 +53,37 @@ FAMILY_SHARE = {1: 0.80, 2: 0.65, 3: 0.20}  # CAM family's share by lead (Hunter
 TRACK_SHOWN_ONLY = {"rrfs"}  # Hunter: "RRFS is just goofy"
 MAX_W = 0.40  # largest share any one model may take within its group
 GLOBALS = {"gfs", "gefs", "hres", "eps"}  # Hunter (30 Oct, again 1 Nov): Days 2-1 blend no global models; shown only
+# THIN / JUMPY CAM FAMILY (bug fix 3 Dec 2026, case 2025-03-14 Day 2: HRRR alone, 2 runs, consistency 0.04, core moved
+# 394 km, took the whole 65% CAM share; research/74_bugfix_cam_coverage_weights):
+# (a) a model needs MIN_RUNS runs (>= 6 h apart, as judged by run_consistency) for full weight: x n_runs / MIN_RUNS below;
+# (b) CAM family support = sum over its models of (within-family weight x consistency x run factor), i.e. the
+#     weighted-mean consistency of the family; the family keeps share x min(1, support / SUPPORT_FULL) and the rest
+#     goes to the global family (not renormalised inside the CAM family). SUPPORT_FULL 0.30: the CAM consistencies
+#     seen in live Day 1 runs were 0.45-0.72 (2 Dec 2026 log), so ordinary days are untouched; NOT scorecard-tuned.
+# (c) each CAM's weight is also scaled by the fraction of the window's hours its runs cover (ci.py <L>|<m>|hrs<init>;
+#     Day 2 HRRR reaches only 12Z-00Z = 13/25 h), the remainder again going to the globals.
+# Days 2-1 with no global share (the live regional-only rule): the globals receive ONLY these shortfalls ("backfill").
+MIN_RUNS = 3
+SUPPORT_FULL = 0.30
 
 
-def run_consistency(v, act, W):
-    """How consistent a model's own runs have been: successive-run core overlap (IoU of each run's top cells, the
-    size of a Slight-risk-like area), core movement (km between core centroids) and swings in its peak (95th pct).
-    Returns (score 0-1, iou, move_km, swing) or None with fewer than 2 runs."""
-    # judge runs at least 6 h apart: hourly HRRR / RAP runs look "steady" just because they are 1 h apart (1 Nov review)
+def spaced_runs(v):
+    """The runs at least 6 h apart (oldest first): hourly HRRR / RAP runs look "steady" just because they are 1 h apart
+    (1 Nov review). run_consistency judges these, and the run-count factor (MIN_RUNS) counts these."""
     kept, last = [], None
     for c, p in v:
         t = datetime.strptime(c[-10:], "%Y%m%d%H")
         if last is None or (t - last).total_seconds() >= 6 * 3600:
             kept.append((c, p))
             last = t
-    v = kept
+    return kept
+
+
+def run_consistency(v, act, W):
+    """How consistent a model's own runs have been: successive-run core overlap (IoU of each run's top cells, the
+    size of a Slight-risk-like area), core movement (km between core centroids) and swings in its peak (95th pct).
+    Returns (score 0-1, iou, move_km, swing) or None with fewer than 2 runs."""
+    v = spaced_runs(v)
     if len(v) < 2:
         return None
     n = max(int(0.12 * act.sum()), 20)
@@ -90,18 +107,26 @@ def run_consistency(v, act, W):
     return score, iou, mv, sw
 
 
-def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_models=False):
-    """Model weight = (own-run consistency)^2 within its family (CAMs vs the rest), family shares by lead; every run of
-    a model counts equally (no recency). A model with one run has no track record yet: it gets its family's LOWEST score."""
+def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_models=False, cov=None):
+    """Model weight = (own-run consistency)^2 x run-count factor within its family (CAMs vs the rest), family shares by
+    lead; every run of a model counts equally (no recency). A model with one run has no track record yet: it gets its
+    family's LOWEST score. cov: {CAM: fraction of the window's hours its runs cover} (default 1). The CAM family's share
+    shrinks with weak support and partial coverage and the shortfall goes to the globals (MIN_RUNS / SUPPORT_FULL above)."""
+    cov = cov or {}
     stats = {m: run_consistency(v, act, W) for m, v in P.items()}
+    rfac = {m: min(1.0, len(spaced_runs(v)) / MIN_RUNS) for m, v in P.items()}  # (a) run-count factor
     share = FAMILY_SHARE.get(L, 0.0)
     fam = (lambda m: "cam") if one_family else (lambda m: "cam" if m in CAM_FAMILY else "other")
-    shown_only = (TRACK_SHOWN_ONLY if L != 3 else set()) | (GLOBALS if L <= 2 and global_share <= 0 else set())
+    shown_only = (TRACK_SHOWN_ONLY if L != 3 else set()) | (GLOBALS if L <= 2 and global_share <= 0 and one_family else set())
+    backfill = set()
     if all_models:  # Hunter, 1 Nov 2026 (Monday view): every model incl. RRFS and the globals, one group, consistency only
         shown_only, one_family, fam = set(), True, (lambda m: "cam")
-    elif L <= 2 and global_share <= 0:  # regional models only (NAM 3 km, HRRR, REFS, RAP, NAM 12 km): one group
-        one_family = True
+    elif L <= 2 and global_share <= 0 and one_family:  # explicit --one-family: regional models only, one group (old rule)
         fam = lambda m: "cam"
+    elif L <= 2 and global_share <= 0:  # live rule: regional models only (HRRR, RAP, REFS, ...); the globals get no
+        fam = lambda m: "other" if m in GLOBALS else "cam"  # share of their own, ONLY the CAM shortfall (bug fix 3 Dec)
+        backfill = {m for m in P if m in GLOBALS}
+        share = 1.0
     elif L <= 2:  # test: globals get global_share, the regional models (incl. NAM 12 km) the rest
         fam = lambda m: "other" if m in GLOBALS else "cam"
         share = 1.0 - global_share
@@ -110,13 +135,14 @@ def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_mo
     shares = {"cam": share if "other" in present else 1.0, "other": (1 - share) if "cam" in present else 1.0}
     if L >= 4:  # Days 4+: globals only (Day 3 keeps its regional share, FAMILY_SHARE[3])
         shares = {"cam": 0.0, "other": 1.0} if "other" in present else shares
-    raw = {}
+    raw, cons, support = {}, {}, {}
     for f in ("cam", "other"):
         ms = [m for m in used if fam(m) == f]
         known = [stats[m][0] for m in ms if stats[m]]
         low = float(np.min(known)) if known else 0.5
         for m in ms:
-            raw[m] = (stats[m][0] if stats[m] else low) ** 2
+            cons[m] = stats[m][0] if stats[m] else low
+            raw[m] = cons[m] ** 2 * rfac[m]
         tot = sum(raw[m] for m in ms) or 1.0
         for m in ms:
             raw[m] = raw[m] / tot
@@ -131,24 +157,43 @@ def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_mo
             fs = sum(raw[m] for m in free) or 1.0
             for m in free:
                 raw[m] += extra * raw[m] / fs
-        for m in ms:
-            raw[m] = shares[f] * raw[m]
+        support[f] = sum(raw[m] * cons[m] * rfac[m] for m in ms)  # (b) weighted-mean consistency x run factor
+    cam_ms = [m for m in used if fam(m) == "cam"]
+    oth_ms = [m for m in used if fam(m) == "other"]
+    if cam_ms and oth_ms:  # (b) + (c): CAM shortfall -> global family
+        g = min(1.0, support["cam"] / SUPPORT_FULL)
+        cw = sum(raw[m] * cov.get(m, 1.0) for m in cam_ms)
+        for m in cam_ms:
+            raw[m] = shares["cam"] * g * raw[m] * cov.get(m, 1.0)
+        eff_cam = sum(raw[m] for m in cam_ms)
+        for m in oth_ms:
+            raw[m] = (1.0 - eff_cam) * raw[m]
+        fam_txt = (f"CAM family nominal {shares['cam']:.2f} x support {min(1.0, g):.2f} (weighted consistency x run factor "
+                   f"{support['cam']:.3f} / {SUPPORT_FULL:.2f}) x coverage {cw:.2f} = {eff_cam:.2f}; global family "
+                   f"{1.0 - eff_cam:.2f}" + (" (backfill only: live Days 2-1 rule)" if backfill else "")
+                   + f"  [global support {support['other']:.3f}]")
+    else:
+        for f in ("cam", "other"):
+            for m in [m for m in used if fam(m) == f]:
+                raw[m] = shares[f] * raw[m]
+        fam_txt = "one family: " + ", ".join(f"{f} {sum(raw[m] for m in used if fam(m) == f):.2f}" for f in sorted(present))
     print("\nTRACK-RECORD WEIGHTS (no default model weights; every run counts equally)")
-    print(f"{'model':5s} family runs  core IoU  move km  peak swing  consistency  weight")
+    print(f"{'model':5s} family runs  core IoU  move km  peak swing  consistency  run-f  cover  weight")
     blend, wsum = 0.0, 0.0
     for m, v in P.items():
         st = stats[m]
         w = raw.get(m, 0.0)
         txt = f"{st[1]:.2f}      {st[2]:5.0f}    {st[3]:.2f}        {st[0]:.2f}" if st else "  -          -        -        (1 run)"
-        print(f"{m:5s} {fam(m):6s} {len(v):3d}   {txt}       {w:.2f}{'  (shown only)' if m in shown_only else ''}")
+        note = "  (shown only)" if m in shown_only else ("  (backfill)" if m in backfill else "")
+        print(f"{m:5s} {fam(m):6s} {len(v):3d}   {txt}       {rfac[m]:.2f}   {cov.get(m, 1.0):.2f}   {w:.2f}{note}")
         n = len(v)
         rows[m]["wc"] = np.full(n, 1.0 / n)
         rows[m]["Wm"] = w
         if w > 0:
             blend = blend + w * np.mean([p for _, p in v], axis=0)
             wsum += w
+    print(f"EFFECTIVE FAMILY SHARES Day {L}: {fam_txt}")
     return blend / wsum, wsum
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -230,7 +275,10 @@ def main():
     blend /= wsum
     flat /= flatw
     if a.mode == "track":
-        blend, wsum = track_weights(P, rows, act, W, L, a.one_family, a.global_share, a.all_models)
+        # window coverage of each CAM over the cycles actually used (ci.py hours masks; older files: 1 = no change)
+        hm = {m: [z[f"{L}__{m}__hrs{c}"] for c, _ in v if f"{L}__{m}__hrs{c}" in z.files] for m, v in P.items()}
+        cov = {m: float(np.max(h, axis=0).mean()) for m, h in hm.items() if h}
+        blend, wsum = track_weights(P, rows, act, W, L, a.one_family, a.global_share, a.all_models, cov)
     lab = lambda c: f"{c[6:8]}/{c[8:10]}Z"
     print(f"Day {L} pool cycles: {', '.join(lab(c) for c in rows[next(iter(rows))]['cyc'])}  (active area {int(act.sum())} cells)")
     print(f"{'model':5s}  {'cycle weights (oldest -> newest)':42s} stability  k     support  a     base -> final weight")

@@ -190,6 +190,45 @@ def lapse_rate_0_3km(t2m, z_sfc, levels):
     return (t2m - out) / ((zt - z0) / 1000.0)
 
 
+STD_Z = {850: 1457.0, 700: 3012.0, 500: 5574.0}  # standard-atmosphere heights (m), last-resort layer depths
+
+
+def lapse_layers(t2m, t850, t700, t500, z850=None, z700=None, z500=None, zs=None, sp=None):
+    """Layer lapse rates (C/km, positive = cooling with height) for the training table / diagnostics (Hunter 3 Dec 2026,
+    research/74_bugfix_cam_coverage_weights). Display / data only: nothing scores on them.
+
+    t2m, t850, t700, t500 in K; z* geopotential heights (m); zs surface height (m; default orography()); sp surface
+    pressure (Pa). Depth of each layer: the heights where given (surface = zs + 2 m; when zs is not the model's own,
+    sp is preferred for the surface layer: hypsometric from the layer-mean temperature); else hypsometric; else the
+    standard-atmosphere heights. CAMs (no sp in their sets): z850 minus the static terrain.
+    Masked (NaN): lr_sfc850 where the surface is too close to / above 850 mb (sp < 870 hPa; without sp: 850 mb less
+    than 200 m above the surface); lr_850700 where 850 mb is below ground (sp < 850 hPa or z850 < zs); lr_700500 where
+    700 mb is below ground."""
+    t2m, t850, t700, t500 = (np.asarray(x, float) for x in (t2m, t850, t700, t500))
+    own_zs = zs is not None  # the model's own terrain (GFS); otherwise the static GFS terrain on the 0.5 deg grid
+    zs = orography() if zs is None else np.asarray(zs, float)
+    hyp = lambda ta, tb, pa, pb: _RD_G * 0.5 * (ta + tb) * np.log(pa / pb)
+    if z850 is not None and (own_zs or sp is None):
+        d_s8 = np.asarray(z850, float) - (zs + 2.0)
+    elif sp is not None:  # e.g. HRES / EPS: own surface pressure beats a foreign terrain height
+        d_s8 = hyp(t2m, t850, np.asarray(sp, float), 85000.0)
+    else:
+        d_s8 = STD_Z[850] - (zs + 2.0)
+    d_87 = (np.asarray(z700, float) - np.asarray(z850, float)) if z850 is not None and z700 is not None else hyp(t850, t700, 850.0, 700.0)
+    d_75 = (np.asarray(z500, float) - np.asarray(z700, float)) if z700 is not None and z500 is not None else hyp(t700, t500, 700.0, 500.0)
+    if sp is not None:
+        ok_s8, ok_87 = np.asarray(sp, float) >= 87000.0, np.asarray(sp, float) >= 85000.0
+    else:
+        ok_s8 = d_s8 >= 200.0
+        ok_87 = (np.asarray(z850, float) if z850 is not None else STD_Z[850]) >= zs
+    ok_s8 = ok_s8 & (d_s8 > 50.0)  # guard: never divide by a near-zero depth
+    ok_75 = (np.asarray(z700, float) if z700 is not None else STD_Z[700]) >= zs
+    km = lambda d: np.maximum(d, 1.0) / 1000.0
+    return {"lr_sfc850": np.where(ok_s8, (t2m - t850) / km(d_s8), np.nan),
+            "lr_850700": np.where(ok_87 & (d_87 > 50.0), (t850 - t700) / km(d_87), np.nan),
+            "lr_700500": np.where(ok_75 & (d_75 > 50.0), (t700 - t500) / km(d_75), np.nan)}
+
+
 def surface_height_from_sp(sp, t2m, levels_p):
     """Model surface height (m) from surface pressure (Pa): Z interpolated in ln p between the pressure levels that
     bracket sp; below the lowest level, hypsometric with the mean of T2m and that level's T.
