@@ -1,0 +1,96 @@
+name: obs-points
+run-name: obs-points ${{ inputs.date }}
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Convective day YYYY-MM-DD (valid hours are counted from 00Z of this date)"
+        required: true
+      points:
+        description: "NAME:lat:lon,NAME:lat:lon,... (lon negative west)"
+        required: true
+      valids:
+        description: "Valid hours after 00Z of date (24 = 00Z next day)"
+        default: "18,21,24,27"
+      srcs:
+        description: 'JSON list of profile sources: rap (00 h analyses), rapHH, hrrrHH'
+        default: '["rap","rap12","hrrr12"]'
+      raob_times:
+        description: "RAOB hours after 00Z of date"
+        default: "12,24,36"
+      raob_sites:
+        description: "IEM RAOB ids fetched singly if missing from the bulk call"
+        default: "KSGF,KLZK,KILX,KDVN,KTOP,KOAX,KOHX,KJAN,KLCH,KSHV"
+env:
+  PIP_PKGS: numpy scipy pandas requests eccodes matplotlib metpy
+jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        src: ${{ fromJSON(inputs.srcs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - run: |
+          mkdir -p prof
+          python -u obs_points.py profiles --src ${{ matrix.src }} --date "${{ inputs.date }}" --points "${{ inputs.points }}" --valids "${{ inputs.valids }}" --out prof 2>&1 | tee prof/log_${{ matrix.src }}.txt || true
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prof-${{ matrix.src }}
+          path: prof
+          retention-days: 3
+  raob:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - run: |
+          mkdir -p prof
+          python -u obs_points.py raob --date "${{ inputs.date }}" --times "${{ inputs.raob_times }}" --sites "${{ inputs.raob_sites }}" --out prof 2>&1 | tee prof/log_raob.txt || true
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prof-raob
+          path: prof
+          retention-days: 3
+  final:
+    needs: [profiles, raob]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q $PIP_PKGS
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prof-*
+          path: prof
+          merge-multiple: true
+      - run: |
+          mkdir -p pts_out
+          python -u obs_points.py final --date "${{ inputs.date }}" --points "${{ inputs.points }}" --prof prof --out pts_out 2>&1 | tee pts_out/log_final.txt || true
+          cp prof/log_*.txt pts_out/ || true
+          du -sh pts_out; ls -la pts_out
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pts-${{ inputs.date }}
+          path: pts_out
+          retention-days: 30
