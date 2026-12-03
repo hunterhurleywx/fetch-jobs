@@ -96,6 +96,7 @@ def want_profile(e):
 
 
 _PG = {}
+PT_MAXD = 0.15  # max nearest-grid-point distance (deg, lon scaled); obs_points raises it for 0.25 deg global grids
 
 
 def ptgeom(h):
@@ -116,7 +117,7 @@ def ptgeom(h):
         for name, (pl, po) in POINTS2.items():
             d = (lat - pl) ** 2 + ((lon - po) * math.cos(math.radians(pl))) ** 2
             j, i = np.unravel_index(np.argmin(d), d.shape)
-            if d[j, i] > 0.15 ** 2:
+            if d[j, i] > PT_MAXD ** 2:
                 continue
             i2 = i + 1 if i + 1 < ni else i - 1
             sg = 1 if i2 > i else -1

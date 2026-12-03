@@ -8,12 +8,18 @@ on:
         required: true
       points:
         description: "NAME:lat:lon,NAME:lat:lon,... (lon negative west)"
-        required: true
+        default: ""
+      grid:
+        description: "Sounding grid LAT,LON,HALF_KM,STEP_KM (N-S + E-W axes through the centre); empty = none"
+        default: ""
+      transect:
+        description: "Transect target LAT,LON (points every STEP_KM from the grid centre); needs grid"
+        default: ""
       valids:
         description: "Valid hours after 00Z of date (24 = 00Z next day)"
         default: "18,21,24,27"
       srcs:
-        description: 'JSON list of profile sources: rap (00 h analyses), rapHH, hrrrHH'
+        description: 'JSON list of profile sources: rap (00 h analyses), rapHH, hrrrHH, gfsYYYYMMDDHH, hresYYYYMMDDHH'
         default: '["rap","rap12","hrrr12"]'
       raob_times:
         description: "RAOB hours after 00Z of date"
@@ -39,7 +45,7 @@ jobs:
       - run: pip install -q $PIP_PKGS
       - run: |
           mkdir -p prof
-          python -u obs_points.py profiles --src ${{ matrix.src }} --date "${{ inputs.date }}" --points "${{ inputs.points }}" --valids "${{ inputs.valids }}" --out prof 2>&1 | tee prof/log_${{ matrix.src }}.txt || true
+          python -u obs_points.py profiles --src ${{ matrix.src }} --date "${{ inputs.date }}" --points "${{ inputs.points }}" --grid "${{ inputs.grid }}" --transect "${{ inputs.transect }}" --valids "${{ inputs.valids }}" --out prof 2>&1 | tee prof/log_${{ matrix.src }}.txt || true
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
@@ -70,7 +76,7 @@ jobs:
     needs: [profiles, raob]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -84,7 +90,7 @@ jobs:
           merge-multiple: true
       - run: |
           mkdir -p pts_out
-          python -u obs_points.py final --date "${{ inputs.date }}" --points "${{ inputs.points }}" --prof prof --out pts_out 2>&1 | tee pts_out/log_final.txt || true
+          python -u obs_points.py final --date "${{ inputs.date }}" --points "${{ inputs.points }}" --grid "${{ inputs.grid }}" --transect "${{ inputs.transect }}" --prof prof --out pts_out 2>&1 | tee pts_out/log_final.txt || true
           cp prof/log_*.txt pts_out/ || true
           du -sh pts_out; ls -la pts_out
         shell: bash
