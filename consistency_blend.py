@@ -46,8 +46,10 @@ def wcorr(a, b, m, w):
     return float((w * a * b).sum() / np.sqrt((w * a * a).sum() * (w * b * b).sum()))
 
 
-CAM_FAMILY = {"nam", "hrrr", "rap", "refs"}
-FAMILY_SHARE = {1: 0.80, 2: 0.65}  # CAM family's share by lead (Hunter: CAMs get hefty weight from the start)
+CAM_FAMILY = {"nam", "hrrr", "rap", "refs", "rrfs", "nam12"}  # regional family (rrfs / nam12 matter at Day 3: they reach it)
+FAMILY_SHARE = {1: 0.80, 2: 0.65, 3: 0.20}  # CAM family's share by lead (Hunter: CAMs get hefty weight from the start)
+# Day 3 (Hunter 3 Dec 2026, research/67_day3_vs_spc): globals 80% + regional models that reach the window (RRFS; REFS /
+# NAM 12 km on past cases) 20%: overlap with SPC Day 3 15% areas 0.40 -> 0.46 on 47 cases; globals only when none reach it.
 TRACK_SHOWN_ONLY = {"rrfs"}  # Hunter: "RRFS is just goofy"
 MAX_W = 0.40  # largest share any one model may take within its group
 GLOBALS = {"gfs", "gefs", "hres", "eps"}  # Hunter (30 Oct, again 1 Nov): Days 2-1 blend no global models; shown only
@@ -94,7 +96,7 @@ def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_mo
     stats = {m: run_consistency(v, act, W) for m, v in P.items()}
     share = FAMILY_SHARE.get(L, 0.0)
     fam = (lambda m: "cam") if one_family else (lambda m: "cam" if m in CAM_FAMILY else "other")
-    shown_only = TRACK_SHOWN_ONLY | (GLOBALS if L <= 2 and global_share <= 0 else set())
+    shown_only = (TRACK_SHOWN_ONLY if L != 3 else set()) | (GLOBALS if L <= 2 and global_share <= 0 else set())
     if all_models:  # Hunter, 1 Nov 2026 (Monday view): every model incl. RRFS and the globals, one group, consistency only
         shown_only, one_family, fam = set(), True, (lambda m: "cam")
     elif L <= 2 and global_share <= 0:  # regional models only (NAM 3 km, HRRR, REFS, RAP, NAM 12 km): one group
@@ -106,7 +108,7 @@ def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_mo
     used = [m for m in P if m not in shown_only]
     present = {fam(m) for m in used}
     shares = {"cam": share if "other" in present else 1.0, "other": (1 - share) if "cam" in present else 1.0}
-    if L >= 3:
+    if L >= 4:  # Days 4+: globals only (Day 3 keeps its regional share, FAMILY_SHARE[3])
         shares = {"cam": 0.0, "other": 1.0} if "other" in present else shares
     raw = {}
     for f in ("cam", "other"):
@@ -157,6 +159,9 @@ def main():
     ap.add_argument("--exclude", nargs="*", default=[], help="models to leave out, e.g. rrfs (with/without comparisons)")
     ap.add_argument("--no-draw", action="store_true", help="skip the single-map PNGs (batch re-weighting)")
     ap.add_argument("--tag", default="", help="suffix for the saved blend file (side versions, e.g. _cam)")
+    ap.add_argument("--outdir", default="", help="read/write this output folder instead of <case>/output (issue-time tests)")
+    ap.add_argument("--allow", default="", help="only these cycles, 'model:YYYYMMDDHH,...;model:...' (models not listed are dropped); "
+                                                "for re-issuing a past day with only the runs available then")
     ap.add_argument("--global-share", type=float, default=0.0,
                     help="Days 2-1 test only: give the global models this share of the blend (0 = live rule: none)")
     ap.add_argument("--all-models", action="store_true", help="track mode: every model (RRFS and globals too) in one group")
@@ -167,6 +172,9 @@ def main():
                          "by day, RAP only from the 03Z day-before run, RRFS shown not blended")
     a = ap.parse_args()
     out = os.path.join(CASES_DIR, a.date, "output")
+    if a.outdir:
+        out = a.outdir
+    allow = {m: set(v.split(",")) for m, v in (x.split(":") for x in a.allow.split(";") if x)} if a.allow else None
     res, z = np.load(os.path.join(out, "results.npz")), np.load(os.path.join(out, "ci_layers.npz"))
     cal = json.load(open(os.path.join(CASES_DIR, "calibration_provisional.json")))["env_ci"]
     us, L = plot_hhwx.us_mask(), a.lead
@@ -187,6 +195,12 @@ def main():
             continue
         lay = [z[f"{L}__{m}__{k}"] for k in ("p_model", "p_lift", "sustain")]
         ks = sorted(k for k in res.files if k.startswith(f"{SEV}|{L}|{m}|cyc"))
+        if os.environ.get("POGS_MAX_CYCLE"):  # redraw an earlier run's map after newer cycles were added to the case
+            ks = [k for k in ks if k[-10:] <= os.environ["POGS_MAX_CYCLE"]]
+        if allow is not None:
+            ks = [k for k in ks if k[-10:] in allow.get(m, ())]
+            if not ks:
+                continue
         if m not in ("nam12", "rrfs", "nam", "hrrr", "rap", "refs"):  # globals: the pool's newest POOL_CYCLES (a --pool-end run adds newer cycles)
             ks = ks[-POOL_CYCLES:]
         if a.mode == "track" and m == "rap":  # RAP only "gets its act together" from the 03Z day-before run (Hunter)
