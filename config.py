@@ -26,8 +26,10 @@ VIEWS = {
 # POGS_WINDOW=full: the whole convective day 12Z-12Z every 3 h (Hunter 2 Dec 2026: 23% of reports in 61 cases fall
 # outside 18-06Z, 17% after 06Z; morning/overnight cool-season events). Full mode also keeps the classic 18-06Z
 # window as side products ('day0618' env keys, 'w0618' storm-start layers) for a like-for-like comparison.
-WINDOW = os.environ.get("POGS_WINDOW", "").strip()
-VALID_OFFSETS = tuple(range(0, 25, 3)) if WINDOW == "full" else (6, 9, 12, 15, 18)
+# LIVE DEFAULT since 3 Dec 2026 (Hunter): the full day. POGS_WINDOW=classic restores 18Z-06Z. Calibration was fitted on
+# 18Z-06Z maps, so full-day percentages read high until it is refit on the full-day reruns (research/63).
+WINDOW = os.environ.get("POGS_WINDOW", "").strip() or "full"
+VALID_OFFSETS = (6, 9, 12, 15, 18) if WINDOW == "classic" else tuple(range(0, 25, 3))
 POOL_CYCLES = 6  # ~36 h of 6-hourly cycles per lead day
 
 # ---------------------------------------------------------------------------

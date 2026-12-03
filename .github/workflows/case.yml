@@ -38,7 +38,7 @@ on:
         description: "1 = re-blend every lead with the track-record weights and draw past-case maps (artifact track-<date>)"
         default: "0"
       window:
-        description: "full = whole convective day 12Z-12Z every 3 h (keeps 18-06Z side products); empty = classic 18Z-06Z"
+        description: "default (empty or full) = whole convective day 12Z-12Z every 3 h, keeps 18-06Z side products; classic = old 18Z-06Z"
         default: ""
       vanilla:
         description: "1 = past-case rerun with the models the case originally had (NAM / NAM 12 km kept, EPS / GEFS at Days 2-1)"

@@ -176,7 +176,7 @@ def main():
     ap.add_argument("--skip", default="", help='real-time: runs that count as missing (POGS_SKIP), e.g. "hres:2026103118,eps:2026103118"')
     ap.add_argument("--track", action="store_true", help="re-blend all leads with track-record weights in the cloud; "
                     "download ONLY the maps + summary (track-<date>) into pages/pasttrack, not the case files")
-    ap.add_argument("--window", default="", choices=["", "full"], help="full = whole convective day 12Z-12Z (GitHub only; "
+    ap.add_argument("--window", default="", choices=["", "full", "classic"], help="default = whole convective day 12Z-12Z; classic = 18Z-06Z (GitHub only; "
                     "keeps the 18-06Z side products day0618 / w0618)")
     ap.add_argument("--vanilla", action="store_true", help="past-case rerun with the case's original models "
                     "(POGS_USE_RETIRED=1, POGS_D21_ENS=1; GitHub only)")
