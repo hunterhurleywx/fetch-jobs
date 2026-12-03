@@ -245,7 +245,9 @@ ENS_BASES = ("gefs", "eps")
 def ens_skipped(model, lead):
     """True when this model (or one of its sets, e.g. eps_pl / gefs_x) is an ensemble skipped at this lead."""
     base = model.split("_")[0]
-    return base in ENS_BASES and lead <= 2 and os.environ.get("POGS_D21_ENS", "") != "1"
+    # Days 1-3 since 3 Dec 2026 (Hunter; research/65_globals_ens_d12/01_ensembles_d3to8.md: GEFS/EPS add nothing at Day 3,
+    # steadiness check research/67_day3_vs_spc/steadiness.txt passed). POGS_D21_ENS=1 (vanilla reruns) keeps them.
+    return base in ENS_BASES and lead <= 3 and os.environ.get("POGS_D21_ENS", "") != "1"
 
 
 def case_setup(conv_day, leads=(7, 6, 5)):
