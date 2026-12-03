@@ -16,6 +16,7 @@ UA_MODELS="gfs_snd hres_snd gefs_pl eps_pl"
 ADD_MODELS="gfs_add gefs_add hres_add hrrr_add rap_add hrrr_sfc"
 EPS_ADD="eps_add"
 PCL_MODELS="hres_pcl eps_pcl"
+CD_MODELS="hrrr_cd rap_cd rrfs_cd refs_cd nam_cd nam12_cd"  # cam_diag extras (2 m T/Td, MUCAPE); NAM sets only on vanilla reruns
 export POGS_CAM_RUNS="${CAM_RUNS:-}" POGS_EC_CIN="${EC_CIN:-1}"
 ADD=""; [ "${ADDONS:-1}" != "0" ] && ADD="$ADD_MODELS $EPS_ADD"
 FAILED=0
@@ -97,6 +98,15 @@ step "score (run_case)" 1 bash -c "python -u run_case.py '$D' --leads $LEADS --n
 step "verify" 0 bash -c "python -u verify_case.py '$D' > '$L/verify.log' 2>&1"
 step "CI layer" 1 bash -c "python -u ci.py '$D' --leads $LEADS > '$L/ci.log' 2>&1 && python -u ci.py '$D' --leads $LEADS --env v3 --out ci_layers_v3.npz > '$L/ci_v3.log' 2>&1"
 step "upper-air diagnostics" 0 bash -c "python -u diag_upper.py '$D' --leads $LEADS > '$L/diag_upper.log' 2>&1"
+cam_diag_step() {  # research/72_cam_diag: small <model>_cd set (own R2 manifest), then cam_diag.py -> output/cam_diag.npz
+  local M="${POGS_CACHE:-/tmp}/r2_manifest_cd.json"
+  python -u r2_cache.py pull "$D" --leads $LEADS --models $CD_MODELS hrrr_srh rap_srh rrfs_srh refs_srh --manifest "$M" || true
+  DL_TIMEOUT=1800 dl cd $(q 16) 96 4 $CD_MODELS || true
+  python -u r2_cache.py push "$D" --leads $LEADS --models $CD_MODELS --manifest "$M" || true
+  python -u cam_diag.py "$D" --leads $LEADS > "$L/cam_diag.log" 2>&1; local s=$?
+  tail -n 6 "$L/cam_diag.log"; return $s
+}
+step "CAM ingredient diagnostics (cam_diag, display only)" 0 cam_diag_step
 AI_RUNS=$(echo "${POGS_CAM_RUNS:-}" | tr ';' '\n' | grep -E '^(aifs|aifs_ens|aigfs):' | tr '\n' ' ')
 if [ -n "$AI_RUNS" ]; then  # AI models (experimental, display only): ECMWF AIFS / AIFS ENS, scored per run + meso-low track
   pip install -q matplotlib cartopy scikit-learn shapely pandas >/dev/null 2>&1 || true

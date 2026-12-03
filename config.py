@@ -167,6 +167,13 @@ CAM_OPTIONAL = {"uh25"}  # RAP has no UH
 # 2dfldnomads carry both layers; NAM 12 km awphys has 0-3 km only.
 CAM_SRH_FIELDS = {"srh1": ("HLCY", "1000-0 m above ground", "inst"), "srh3": ("HLCY", "3000-0 m above ground", "inst")}
 CAM_MAX_KEYS = {"refc", "uh25"}
+# CAM ingredient-diagnostic extras for cam_diag.py (display only; nothing scores on them), cached as <model>_cd after
+# scoring. Everything else cam_diag stores (winds 10 m/850/500, T/Z 700/500, q2, PWAT, omega, CAPE/CIN) is already in
+# the main CAM set. Sizes from the .idx, 3 Dec 2026: HRRR 2.8 MB, RAP 0.17 MB, RRFS 4.1 MB (2dfld), REFS 3.4 MB per
+# member, per forecast hour (~15% of the main CAM set). REFS members have no MUCAPE (optional). research/72_cam_diag.
+CAM_CD_FIELDS = {"t2m": ("TMP", "2 m above ground", "inst"), "d2m": ("DPT", "2 m above ground", "inst"),
+                 "mucape": ("CAPE", "255-0 mb above ground", "inst")}
+CAM_CD_OPTIONAL = {"mucape"}
 # NAM 12 km is a global-type model (parameterized convection; Hunter 30 Oct 2026): its storm signal is convective
 # precip (3-h ACPCP buckets) plus mid-level RH, cached as "nam12_x", not simulated reflectivity
 NAM12_X_FIELDS = {"acpcpb": ("ACPCP", "surface", "acc3"), "rh700": ("RH", "700 mb", "inst"), "rh500": ("RH", "500 mb", "inst")}
@@ -214,7 +221,7 @@ def fh_available(model, init, fh):
     """Whether a model run has output at forecast hour fh."""
     if fh <= 0:
         return False
-    model = model.replace("_snd", "").replace("_x", "").replace("_z", "").replace("_ci", "").replace("_ua", "").replace("_pl", "").replace("_add", "").replace("_sfc", "").replace("_pcl", "").replace("_srh", "")
+    model = model.replace("_snd", "").replace("_x", "").replace("_z", "").replace("_ci", "").replace("_ua", "").replace("_pl", "").replace("_add", "").replace("_sfc", "").replace("_pcl", "").replace("_srh", "").replace("_cd", "")
     if model == "hrrr":
         return fh <= 18 or (init.hour % 6 == 0 and fh <= 48)
     if model == "nam":

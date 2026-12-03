@@ -80,6 +80,7 @@ jobs:
       ADD_MODELS: gfs_add gefs_add hres_add hrrr_add rap_add hrrr_sfc
       EPS_ADD: eps_add
       SRH_MODELS: hrrr_srh rap_srh rrfs_srh refs_srh  # native helicity, only with srh=native
+      CD_MODELS: hrrr_cd rap_cd rrfs_cd refs_cd nam_cd nam12_cd  # cam_diag extras (2 m T/Td, MUCAPE); NAM sets only on vanilla reruns
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -193,6 +194,17 @@ jobs:
           python -u ci.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --env v3 --out ci_layers_v3.npz 2>&1 | tee "cases/${{ inputs.date }}/logs/ci_v3.log"
       - name: Upper-air diagnostics (member means per model, cycle and valid time)
         run: python -u diag_upper.py "${{ inputs.date }}" --leads ${{ inputs.leads }} 2>&1 | tee "cases/${{ inputs.date }}/logs/diag_upper.log" || true
+      - name: CAM ingredient diagnostics (cam_diag.py -> output/cam_diag.npz; display only, after scoring)
+        # research/72_cam_diag: small extra set <model>_cd (2 m T / Td, MUCAPE; ~15% of the main CAM bytes), own R2 manifest
+        # so it cannot disturb the other sets' push bookkeeping; then member-mean ingredient fields per CAM run and valid time
+        continue-on-error: true
+        run: |
+          D="${{ inputs.date }}"; M="$POGS_CACHE/r2_manifest_cd.json"
+          python -u r2_cache.py pull "$D" --leads ${{ inputs.leads }} --models $CD_MODELS $SRH_MODELS --manifest "$M" || true
+          timeout 1800 python -u download_case.py "$D" --leads ${{ inputs.leads }} --models $CD_MODELS             --ncep-workers 48 --ec-workers 4 --decode-procs 4 > "cases/$D/logs/download_cd.log" 2>&1 || echo "cd download exit $?"
+          tail -n 3 "cases/$D/logs/download_cd.log"
+          python -u r2_cache.py push "$D" --leads ${{ inputs.leads }} --models $CD_MODELS --manifest "$M" || true
+          python -u cam_diag.py "$D" --leads ${{ inputs.leads }} 2>&1 | tee "cases/$D/logs/cam_diag.log"
       - name: Native-helicity test (srh=native; Days 2-1 track blend, 2pt vs native)
         if: inputs.srh == 'native'
         continue-on-error: true

@@ -19,6 +19,7 @@
 !/plots.py
 !/orog_0p5.npy
 !/diag_upper.py
+!/cam_diag.py
 !/coarse_parcel.py
 !/derive_parcel.py
 !/cape_diag.py
