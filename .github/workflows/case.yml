@@ -1,5 +1,5 @@
 name: run-case
-run-name: case ${{ inputs.date }} | ${{ inputs.leads }}${{ inputs.cam_runs != '' && ' | latest CAMs' || '' }}${{ inputs.ec_cin == '0' && ' | no EC CIN' || '' }}${{ inputs.addons == '0' && ' | no add-ons' || '' }}${{ inputs.pool_end != '' && format(' | pool to {0}', inputs.pool_end) || '' }}${{ inputs.srh != '' && inputs.srh != '2pt' && format(' | srh {0}', inputs.srh) || '' }}${{ inputs.skip != '' && ' | frozen' || '' }}${{ inputs.track == '1' && ' | track' || '' }}${{ inputs.mode == '1' && ' | mode' || (inputs.mode == '2' && ' | mode v2' || '') }}${{ inputs.window != '' && format(' | window {0}', inputs.window) || '' }}
+run-name: case ${{ inputs.date }} | ${{ inputs.leads }}${{ inputs.cam_runs != '' && ' | latest CAMs' || '' }}${{ inputs.ec_cin == '0' && ' | no EC CIN' || '' }}${{ inputs.addons == '0' && ' | no add-ons' || '' }}${{ inputs.pool_end != '' && format(' | pool to {0}', inputs.pool_end) || '' }}${{ inputs.srh != '' && inputs.srh != '2pt' && format(' | srh {0}', inputs.srh) || '' }}${{ inputs.skip != '' && ' | frozen' || '' }}${{ inputs.track == '1' && ' | track' || '' }}${{ inputs.mode == '1' && ' | mode' || (inputs.mode == '2' && ' | mode v2' || '') }}${{ inputs.window != '' && format(' | window {0}', inputs.window) || '' }}${{ inputs.vanilla == '1' && ' | vanilla' || '' }}
 # Whole pipeline for one convective day in the cloud: SPC files, model fields (decoded-field cache in
 # Cloudflare R2 first, then raw downloads for whatever is missing, main fields and CI extras in
 # parallel), scoring, verification and the CI layer. New decoded fields go back to R2 so reruns skip
@@ -40,6 +40,9 @@ on:
       window:
         description: "full = whole convective day 12Z-12Z every 3 h (keeps 18-06Z side products); empty = classic 18Z-06Z"
         default: ""
+      vanilla:
+        description: "1 = past-case rerun with the models the case originally had (NAM / NAM 12 km kept, EPS / GEFS at Days 2-1)"
+        default: "0"
   # daily.yml (research/54_daily_pipeline) calls this same pipeline once per display day, with daily=1: after scoring,
   # daily_run.py products draws the blend maps and leaves the small outputs as artifact daily-<date>. Dispatch runs never
   # set daily, so they behave exactly as before.
@@ -56,6 +59,7 @@ on:
       mode: {type: string, default: "0"}
       track: {type: string, default: "0"}
       window: {type: string, default: ""}
+      vanilla: {type: string, default: "0"}
       daily: {type: string, default: "0"}
       run_tag: {type: string, default: ""}
       calibration: {type: string, default: "repo"}
@@ -86,6 +90,8 @@ jobs:
       POGS_SRH: ${{ inputs.srh }}
       POGS_SKIP: ${{ inputs.skip }}
       POGS_WINDOW: ${{ inputs.window }}
+      POGS_USE_RETIRED: ${{ inputs.vanilla == '1' && '1' || '' }}
+      POGS_D21_ENS: ${{ inputs.vanilla == '1' && '1' || '' }}
       PCL_MODELS: hres_pcl eps_pcl
     defaults:
       run:

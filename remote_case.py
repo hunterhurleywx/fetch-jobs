@@ -41,7 +41,7 @@ def runs(limit=100, workflow=None):
                          "databaseId,displayTitle,status,conclusion", "-L", str(limit)))
 
 
-def run_title(date, leads, cam_runs="", ec_cin="1", addons="1", aws=False, pool_end="", srh="2pt", skip="", track=False, mode=False, window=""):
+def run_title(date, leads, cam_runs="", ec_cin="1", addons="1", aws=False, pool_end="", srh="2pt", skip="", track=False, mode=False, window="", vanilla=False):
     """The run-name each workflow gives a dispatch: must mirror the `run-name:` line of case.yml / aws_case.yml exactly
     (they differ in order and content; 10 Nov 2026 a mismatch left the launcher waiting forever)."""
     t = f"case {date} | {' '.join(leads)}" + (" | latest CAMs" if cam_runs else "")
@@ -50,18 +50,18 @@ def run_title(date, leads, cam_runs="", ec_cin="1", addons="1", aws=False, pool_
             (" | no add-ons" if addons == "0" else "") + " | aws"
     return t + (" | no EC CIN" if ec_cin == "0" else "") + (" | no add-ons" if addons == "0" else "") + \
         (f" | pool to {pool_end}" if pool_end else "") + (f" | srh {srh}" if srh != "2pt" else "") + \
-        (" | frozen" if skip else "") + (" | track" if track else "") + (" | mode" if mode else "") +         (f" | window {window}" if window else "")
+        (" | frozen" if skip else "") + (" | track" if track else "") + (" | mode" if mode else "") +         (f" | window {window}" if window else "") + (" | vanilla" if vanilla else "")
 
 
-def trigger(date, leads, cam_runs="", ec_cin="1", addons="1", aws=False, attempts="", pool_end="", srh="2pt", skip="", track=False, mode=False, window=""):
+def trigger(date, leads, cam_runs="", ec_cin="1", addons="1", aws=False, attempts="", pool_end="", srh="2pt", skip="", track=False, mode=False, window="", vanilla=False):
     """Dispatch one case and return its run id, matched by run-name."""
-    title = run_title(date, leads, cam_runs, ec_cin, addons, aws, pool_end, srh, skip, track, mode, window)
+    title = run_title(date, leads, cam_runs, ec_cin, addons, aws, pool_end, srh, skip, track, mode, window, vanilla)
     before = {r["databaseId"] for r in runs()}
     gh("workflow", "run", WORKFLOW, "-R", REPO, "-f", f"date={date}", "-f", f"leads={' '.join(leads)}",
        "-f", f"cam_runs={cam_runs}", "-f", f"ec_cin={ec_cin}", "-f", f"addons={addons}",
        *(["-f", f"attempts={attempts}"] if aws and attempts else []), *(["-f", f"pool_end={pool_end}"] if pool_end else []),
        *(["-f", f"srh={srh}"] if srh != "2pt" else []), *(["-f", f"skip={skip}"] if skip else []), *(["-f", "track=1"] if track else []), *(["-f", "mode=1"] if mode else []),
-       *(["-f", f"window={window}"] if window else []))
+       *(["-f", f"window={window}"] if window else []), *(["-f", "vanilla=1"] if vanilla else []))
     while True:
         time.sleep(3)
         new = [r["databaseId"] for r in runs(30) if r["databaseId"] not in before and r["displayTitle"] == title]
@@ -178,6 +178,8 @@ def main():
                     "download ONLY the maps + summary (track-<date>) into pages/pasttrack, not the case files")
     ap.add_argument("--window", default="", choices=["", "full"], help="full = whole convective day 12Z-12Z (GitHub only; "
                     "keeps the 18-06Z side products day0618 / w0618)")
+    ap.add_argument("--vanilla", action="store_true", help="past-case rerun with the case's original models "
+                    "(POGS_USE_RETIRED=1, POGS_D21_ENS=1; GitHub only)")
     ap.add_argument("--realtime", action="store_true", help="aws: on-demand machines only (never reclaimed); backfills default to spot first, then on-demand")
     ap.add_argument("--suffix", default="", help='store the .npz results as <name><suffix>.npz, e.g. "_noeccin"')
     ap.add_argument("--split", action="store_true", help="brand-new cases: parallel download slices to R2 first (prefetch.yml), "
@@ -195,7 +197,7 @@ def main():
     if a.dry_run:
         for d in a.dates:
             log(f"[{d}] would dispatch {WORKFLOW}: '" + run_title(d, a.leads, a.cam_runs, "0" if a.no_ec_cin else "1",
-                "0" if a.no_addons else "1", a.backend == "aws", a.pool_end, a.srh, a.skip, a.track, window=a.window) + "'")
+                "0" if a.no_addons else "1", a.backend == "aws", a.pool_end, a.srh, a.skip, a.track, window=a.window, vanilla=a.vanilla) + "'")
         log(f"at most {a.max_parallel} at once")
         return
     t0 = time.time()
@@ -205,7 +207,7 @@ def main():
             d = queue.pop(0)
             active[d] = trigger(d, a.leads, a.cam_runs, "0" if a.no_ec_cin else "1", "0" if a.no_addons else "1", a.backend == "aws",
                                 "ondemand ondemand" if a.realtime else "", a.pool_end, a.srh, a.skip, a.track,
-                                window=a.window)
+                                window=a.window, vanilla=a.vanilla)
             log(f"[{d}] run {active[d]} started")
         time.sleep(30)
         status = {r["databaseId"]: r for r in runs()}
