@@ -103,6 +103,9 @@ def _fired(model, init, extra, cape_any, t0, t1, cam, valid, mem="det"):
             return None
         if t1.hour % 6 == 3:
             return extra[t1]["acpcpb"] >= 1.0
+        if (t1 - t0).total_seconds() > 6 * 3600:  # multi-bucket span (e.g. the 18-06Z side window): sum 6-h buckets
+            b = [extra[v]["acpcpb"] for v in vt if t0 < v <= t1 and v.hour % 6 == 0 and "acpcpb" in extra[v]]
+            return np.sum(b, axis=0) >= 1.0 if b else None
         if "acpcpb" not in extra[t0]:
             return None
         return extra[t1]["acpcpb"] - extra[t0]["acpcpb"] >= 1.0
@@ -153,7 +156,8 @@ def member_layers(model, init, mem, valid, windows=None):
             return None
         fired = np.sum(buckets, axis=0) >= 1.0
     elif model == "gefs":
-        buckets = [extra[v]["acpcpb"] for v in vt if v.hour in (0, 6) and "acpcpb" in extra[v]]
+        # 6-h buckets ending at 00Z / 06Z (and 18Z / 12Z in the full-day window); the first valid time opens the window
+        buckets = [extra[v]["acpcpb"] for v in vt if v.hour % 6 == 0 and v > vt[0] and "acpcpb" in extra[v]]
         if not buckets:
             return None
         fired = np.sum(buckets, axis=0) >= 1.0
@@ -189,7 +193,24 @@ def member_layers(model, init, mem, valid, windows=None):
     return p_model, np.max(lift, axis=0), np.max(sus, axis=0), win
 
 
-WINDOWS = {"b21": (0, 1), "b00": (1, 2), "b03": (2, 3), "b06": (3, 4)}  # indices into valid (18, 21, 00, 03, 06Z)
+# 3-h blocks by UTC hour (start, end); the full-day window (POGS_WINDOW=full) adds the morning / overnight blocks and
+# 'w0618' = the classic 18Z-06Z window as a side product for like-for-like comparisons
+WINDOWS = {"b21": (18, 21), "b00": (21, 0), "b03": (0, 3), "b06": (3, 6)}
+FULL_WINDOWS = {"b15": (12, 15), "b18": (15, 18), "b09": (6, 9), "b12": (9, 12), "w0618": (18, 6)}
+
+
+def window_times(valid):
+    """{name: (t0, t1)} valid-time pairs for the blocks this window contains."""
+    day12 = valid[0].replace(hour=12)
+    at = lambda h: day12 + timedelta(hours=(h - 12) % 24 if h != 12 else 0)
+    wins = dict(WINDOWS, **(FULL_WINDOWS if valid[0] < day12 + timedelta(hours=6) else {}))
+    out = {}
+    for n, (h0, h1) in wins.items():
+        t0 = at(h0)
+        t1 = t0 + timedelta(hours=(h1 - h0) % 24 or 24)
+        if t0 in valid and t1 in valid:
+            out[n] = (t0, t1)
+    return out
 
 
 def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=None):
@@ -198,7 +219,7 @@ def layers_for_lead(inits, valid, lead=None, cams=None, win_out=None, uh_out=Non
     win_out: optional dict, filled with {name: (per_model {m: (p_model, p_lift)}, blend (p_model, p_lift))}.
     uh_out: optional dict, filled with {model: UH-based p_model} for CAMs whose files carry uh25 (experimental)."""
     cams = cams or {}
-    windows = {n: (valid[a], valid[b]) for n, (a, b) in WINDOWS.items()}
+    windows = window_times(valid)
     out, wacc = {}, {n: {} for n in windows}
     for m in MODELS + [c for c in CAM_MODELS if c in cams]:
         if lead is not None and ens_skipped(m, lead):  # Days 2-1: no EPS / GEFS

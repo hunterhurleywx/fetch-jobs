@@ -23,7 +23,11 @@ VIEWS = {
 }
 
 # Valid-time offsets (h) from 12Z of the convective day: 18Z, 21Z, 00Z, 03Z, 06Z
-VALID_OFFSETS = (6, 9, 12, 15, 18)
+# POGS_WINDOW=full: the whole convective day 12Z-12Z every 3 h (Hunter 2 Dec 2026: 23% of reports in 61 cases fall
+# outside 18-06Z, 17% after 06Z; morning/overnight cool-season events). Full mode also keeps the classic 18-06Z
+# window as side products ('day0618' env keys, 'w0618' storm-start layers) for a like-for-like comparison.
+WINDOW = os.environ.get("POGS_WINDOW", "").strip()
+VALID_OFFSETS = tuple(range(0, 25, 3)) if WINDOW == "full" else (6, 9, 12, 15, 18)
 POOL_CYCLES = 6  # ~36 h of 6-hourly cycles per lead day
 
 # ---------------------------------------------------------------------------

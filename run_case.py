@@ -8,7 +8,7 @@ import argparse
 import os
 import time
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -99,14 +99,18 @@ def score_pool(model, inits, valid):
     Returns per scheme: {'vt': {vt: [member fields]}, 'day': [member day-max],
     'cyc': {init: [member day-max]}} plus mean diagnostics at the 00Z valid time.
     """
-    out = {s: {"vt": {v: [] for v in valid}, "day": [], "cyc": {}} for s in SCHEMES}
+    out = {s: {"vt": {v: [] for v in valid}, "day": [], "day0618": [], "cyc": {}} for s in SCHEMES}
     diag_sum, diag_n = {}, {}
-    v00 = valid[2]
+    day12 = valid[0].replace(hour=12)  # 12Z of the convective day (valid[0] is 18Z, or 12Z with POGS_WINDOW=full)
+    t18, t06 = day12 + timedelta(hours=6), day12 + timedelta(hours=18)
+    v00 = day12 + timedelta(hours=12)
+    full = valid[0] < t18  # whole-day window: also keep the classic 18-06Z day field ('day0618')
     fhof = lambda init, v: int((v - init).total_seconds() // 3600)
     for init in inits:
         for mem in members_of(model):
-            dz12 = height_fall(model, init, mem, valid[0], valid[-1])
+            dz12 = height_fall(model, init, mem, t18, t06)  # 12-h height fall 18Z -> 06Z (same in both windows)
             per_vt = {s: [] for s in SCHEMES}
+            core = {s: [] for s in SCHEMES}
             for v in valid:
                 fh = fhof(init, v)
                 if not fh_available(model, init, fh):
@@ -144,6 +148,8 @@ def score_pool(model, inits, valid):
                 for s in SCHEMES:
                     out[s]["vt"][v].append(sc[s])  # v2h / windh too: the window maps use them (Hunter 2 Dec)
                     per_vt[s].append(sc[s])
+                    if t18 <= v <= t06:
+                        core[s].append(sc[s])
                 if v == v00:
                     for k in DIAG_KEYS:
                         if ing[k] is not None:
@@ -154,6 +160,8 @@ def score_pool(model, inits, valid):
                     dmax = np.max(per_vt[s], axis=0)
                     out[s]["day"].append(dmax)
                     out[s]["cyc"].setdefault(init, []).append(dmax)
+                if full and core[s]:
+                    out[s]["day0618"].append(np.max(core[s], axis=0))
     diag = {k: v / diag_n[k] for k, v in diag_sum.items()}
     return out, diag
 
@@ -172,7 +180,7 @@ def compute(conv_day, leads, log=print):
         cams = cam_pools(conv_day, lead)
         # per-cycle keys for every global cycle plus any newer CAM run (real-time POGS_CAM_RUNS overrides)
         cyc_inits = sorted(set(inits) | {i for runs in cams.values() for i in runs})
-        by_model = {s: {"day": {}, "vt": {v: {} for v in valid}, "cyc": {i: {} for i in cyc_inits}} for s in SCHEMES}
+        by_model = {s: {"day": {}, "day0618": {}, "vt": {v: {} for v in valid}, "cyc": {i: {} for i in cyc_inits}} for s in SCHEMES}
         for model in MODELS + [m for m in CAM_MODELS if m in cams]:
             if ens_skipped(model, lead):  # Days 2-1: EPS / GEFS not downloaded (regional-only blend)
                 continue
@@ -188,6 +196,8 @@ def compute(conv_day, leads, log=print):
             for s in SCHEMES:
                 d = combine(out[s]["day"], s, model)
                 by_model[s]["day"][model] = d
+                if out[s]["day0618"]:
+                    by_model[s]["day0618"][model] = combine(out[s]["day0618"], s, model)
                 res[f"n|{s}|{lead}|{model}"] = np.array(len(out[s]["day"]))
                 for v in valid:
                     by_model[s]["vt"][v][model] = combine(out[s]["vt"][v], s, model)
@@ -205,6 +215,8 @@ def compute(conv_day, leads, log=print):
                 if b is not None:
                     res[f"{s}|{lead}|blend|{tag}"] = b
             put("day", by_model[s]["day"])
+            if by_model[s]["day0618"]:
+                put("day0618", by_model[s]["day0618"])
             for v in valid:
                 put(f"vt{v:%Y%m%d%H}", by_model[s]["vt"][v])
             for i in cyc_inits:
