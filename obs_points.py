@@ -123,7 +123,7 @@ def make_grid_points(center, half_km=200, step_km=25, target=None):
     n = int(half_km // step_km)
     for ax, (dn, de) in (("N", (1, 0)), ("S", (-1, 0)), ("E", (0, 1)), ("W", (0, -1))):
         for k in range(1, n + 1):
-            d = k * step_km
+            d = int(round(k * step_km))
             p = _offset(la, lo, dn * d, de * d)
             P[f"{ax}{d:03d}"] = (round(p[0], 3), round(p[1], 3))
     if target is not None:
@@ -131,7 +131,7 @@ def make_grid_points(center, half_km=200, step_km=25, target=None):
         k = 1
         while k * step_km < dist - 5:
             p = _gc_point(center, target, k * step_km / dist)
-            P[f"T{k * step_km:03d}"] = (round(p[0], 3), round(p[1], 3))
+            P[f"T{int(round(k * step_km)):03d}"] = (round(p[0], 3), round(p[1], 3))
             k += 1
         P[f"T{int(round(dist)):03d}"] = (round(target[0], 3), round(target[1], 3))
     return P
