@@ -65,6 +65,7 @@ GLOBALS = {"gfs", "gefs", "hres", "eps"}  # Hunter (30 Oct, again 1 Nov): Days 2
 # Days 2-1 with no global share (the live regional-only rule): the globals receive ONLY these shortfalls ("backfill").
 MIN_RUNS = 3
 SUPPORT_FULL = 0.30
+MIN_ACTIVE = 20  # fewer active cells than this = a dead-quiet day: consistency is judged over the whole US
 
 
 def spaced_runs(v):
@@ -113,6 +114,8 @@ def track_weights(P, rows, act, W, L, one_family=False, global_share=0.0, all_mo
     family's LOWEST score. cov: {CAM: fraction of the window's hours its runs cover} (default 1). The CAM family's share
     shrinks with weak support and partial coverage and the shortfall goes to the globals (MIN_RUNS / SUPPORT_FULL above)."""
     cov = cov or {}
+    if act.sum() < MIN_ACTIVE:  # callers outside main() (training tables): same quiet-day fallback
+        act = np.ones(act.shape, bool)
     stats = {m: run_consistency(v, act, W) for m, v in P.items()}
     rfac = {m: min(1.0, len(spaced_runs(v)) / MIN_RUNS) for m, v in P.items()}  # (a) run-count factor
     share = FAMILY_SHARE.get(L, 0.0)
@@ -255,6 +258,8 @@ def main():
                 continue
         P[m] = [(k[-10:], ci.finals(res[k], *lay)[1]["env*ci"]) for k in ks]
     act = us & (np.max([p for v in P.values() for _, p in v], axis=0) > 0.05)
+    if act.sum() < MIN_ACTIVE:  # dead-quiet day (no model reaches 0.05 anywhere): judge consistency over the whole US
+        act = us.copy()         # instead of crashing on an empty area (bug found 4 Dec 2026, research/76 random days)
     L3 = {m: np.mean([p for _, p in v[-3:]], axis=0) for m, v in P.items()}
     rows, wsum, flat, flatw = {}, 0.0, 0.0, 0.0
     blend = np.zeros_like(act, float)
