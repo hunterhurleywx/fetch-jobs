@@ -62,8 +62,13 @@ def save(out, name, url, payload, note, sources):
 
 def normalize(geojson_text):
     """SPC's raw .lyr.geojson -> the layout the readers use: properties["level"] = LABEL
-    ("0.15", "SLGT", "SIGN", ...), and drop the empty placeholder features SPC writes for "no area"."""
-    g = json.loads(geojson_text)
+    ("0.15", "SLGT", "SIGN", ...), and drop the empty placeholder features SPC writes for "no area".
+    An empty or broken file (SPC's archive serves 0-byte files for some days, e.g. 24-25 Sep 2026) becomes an empty
+    FeatureCollection instead of crashing the whole case."""
+    try:
+        g = json.loads(geojson_text)
+    except (ValueError, TypeError):
+        return json.dumps({"type": "FeatureCollection", "features": []})
     keep = []
     for f in g.get("features", []):
         p = f.get("properties", {})
