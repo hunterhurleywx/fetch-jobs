@@ -1,5 +1,5 @@
 """CAM ingredient diagnostics for a case (display only): per CAM, run and valid time, the ingredient fields on the
-0.5 deg grid, member means for REFS. The CAM twin of diag_upper.py (globals) + cape_diag.py.
+0.5 deg grid, member means for REFS (and, since 4 Dec 2026, every REFS member as "refs_<member>|..."). The CAM twin of diag_upper.py (globals) + cape_diag.py.
 
     python cam_diag.py 2026-12-03 --leads 1
 
@@ -119,6 +119,8 @@ def main():
                         continue
                     for k, x in f.items():
                         x = np.asarray(x, dtype=np.float64)
+                        if model == "refs":  # each member kept too (4 Dec 2026, Hunter: the mean smears supercell UH tracks)
+                            save[f"refs_{mem}|{init:%Y%m%d%H}|{v:%Y%m%d%H}|{k}"] = x.astype(np.float16)
                         ok = np.isfinite(x)
                         acc[k] = acc.get(k, 0) + np.where(ok, x, 0.0)
                         cnt[k] = cnt.get(k, 0) + ok

@@ -201,6 +201,10 @@ if not RETIRED:  # archived studies: the pre-retirement weights
                  1: (0.0, {"hrrr": 0.40, "nam": 0.25, "rap": 0.20, "nam12": 0.15})}
 
 
+RRFS_OPS_START = datetime(2026, 8, 13)   # first day with operational RRFS on AWS (noaa-rrfs-ops-pds)
+REFS_START = datetime(2026, 9, 10)        # first day with REFS members (rrfsens) on AWS
+
+
 def cam_pools(conv_day, lead):
     """CAM runs available by SPC's ~06Z issuance (cutoff 00Z of the issue day) that reach the window."""
     cut = datetime(conv_day.year, conv_day.month, conv_day.day) - timedelta(days=lead - 1)
@@ -210,6 +214,14 @@ def cam_pools(conv_day, lead):
                  "rap": [h(21), h(15), h(9), h(3)], "nam12": [h(18), h(12), h(6), h(0)]}
     elif lead == 2:
         pools = {"hrrr": [h(6), h(0)], "nam": [h(12), h(6), h(0)], "rap": [h(9), h(3)], "nam12": [h(12), h(6), h(0)]}
+    if lead in (1, 2):
+        # RRFS (ops archive from 12 Aug 2026, 84 h at 00/06/12/18Z) and REFS (members from 9 Sep 2026, 60 h) for past days
+        # too, so training days carry them (Hunter 4 Dec 2026). Before, only the real-time POGS_CAM_RUNS override added them.
+        syn = [h(18), h(12), h(6), h(0)] if lead == 1 else [h(12), h(6), h(0)]
+        if cut >= RRFS_OPS_START:
+            pools["rrfs"] = list(syn)
+        if cut >= REFS_START:
+            pools["refs"] = list(syn)
     elif lead == 3:  # NAM 12 km and RRFS run to 84 h, so their 12Z / 18Z / 00Z runs before Day 3 issuance reach the window
         pools = {"nam12": [h(12), h(6), h(0)], "rrfs": [h(12), h(6), h(0)]}
     else:  # Days 4+: no CAM by default; a real-time override can add the 84 h RRFS runs that reach the window
