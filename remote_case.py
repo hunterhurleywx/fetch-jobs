@@ -142,8 +142,11 @@ def collect(date, run_id, log=print, suffix=""):
             return False
         dest = os.path.join(CASES_DIR, date)
         n = 0
+        only = [x for x in os.environ.get("POGS_COLLECT_ONLY", "").split(",") if x]   # 5 Dec 2026: keep only these .npz
         for root, _, files in os.walk(tmp):
             for f in files:
+                if only and f.endswith(".npz") and not f.startswith(tuple(only)):
+                    continue
                 src = os.path.join(root, f)
                 out = os.path.join(dest, os.path.relpath(src, tmp))
                 if suffix and f.endswith(".npz"):
