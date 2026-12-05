@@ -8,6 +8,7 @@ Subcommands (each one GitHub job; outputs are small PNG/CSV/JSON, no grids):
   profiles --src SRC                point profiles at --valids (hours after 00Z of --date; 24 = 00Z next day). SRC:
                                       rap             RAP 00 h analyses (13 km awp130)
                                       rapHH / hrrrHH  RAP / HRRR (wrfprs) HHZ run of --date
+                                      rrfsHH / refsHH RRFS control / REFS members m001-m005 HHZ run of --date (AWS)
                                       gfsYYYYMMDDHH   GFS 0.25 deg (AWS noaa-gfs-bdp-pds) run at that cycle
                                       hresYYYYMMDDHH  ECMWF HRES 0.25 deg open data (Google mirror; oper 00/12Z, scda 06/18Z;
                                                       pressure levels 1000/925/850/700/600/500/400/300/250/200 only)
@@ -282,6 +283,25 @@ def jobs_for(src, valids):
             url = gfs_url(init, fh) if model == "GFS" else "EC:" + ec_base(init, fh)
             J.append((model, f"{init:%d/%HZ}", v, fh, [url]))
         return J
+    m = re.fullmatch(r"(rrfs|refs)(\d{2})", src)          # 5 Dec 2026: RRFS control + REFS members m001-m005 (AWS)
+    if m:
+        run = int(m.group(2)); init = DAY + timedelta(hours=run)
+        base = "https://noaa-rrfs-ops-pds.s3.amazonaws.com"
+        fmax = (84 if m.group(1) == "rrfs" else 60) if run % 6 == 0 else 18
+        mems = [None] if m.group(1) == "rrfs" else [f"m{i:03d}" for i in range(1, 6)]
+        for mem in mems:
+            for v in valids:
+                fh = int((v - init).total_seconds() // 3600)
+                if fh < 0 or fh > fmax:
+                    continue
+                if mem is None:
+                    urls = [f"{base}/rrfs.{init:%Y%m%d}/{init:%H}/rrfs.t{init:%H}z.{k}.3km.f{fh:03d}.conus.grib2" for k in ("prslev", "2dfld")]
+                    J.append(("RRFS", f"{run:02d}Z", v, fh, urls))
+                else:
+                    urls = [f"{base}/rrfsens.{init:%Y%m%d}/{init:%H}/{mem}/rrfs.t{init:%H}z.{mem}.{k}nomads.3km.f{fh:03d}.conus.grib2"
+                            for k in ("prslev", "2dfld")]
+                    J.append(("REFS", f"{run:02d}Z {mem}", v, fh, urls))
+        return J
     model, run = ("RAP", int(src[3:])) if src.startswith("rap") else ("HRRR", int(src[4:]))
     init = DAY + timedelta(hours=run)
     for v in valids:
@@ -542,7 +562,8 @@ def _src_style(m, run, srcs):
         return dict(color="black", lw=2.2, ls="-", zorder=5)
     runs = sorted((r for mm, r in srcs if mm == m), key=lambda r: (r[:2], r[3:]))
     rank = len(runs) - 1 - runs.index(run)
-    cmap = {"GFS": plt.cm.Oranges, "HRES": plt.cm.Blues, "HRRR": plt.cm.Greens, "RAP": plt.cm.Purples}.get(m, plt.cm.Greys)
+    cmap = {"GFS": plt.cm.Oranges, "HRES": plt.cm.Blues, "HRRR": plt.cm.Greens, "RAP": plt.cm.Purples,
+            "RRFS": plt.cm.Reds, "REFS": plt.cm.copper}.get(m, plt.cm.Greys)
     return dict(color=cmap(0.85 - 0.22 * min(rank, 2)), lw=1.6 if rank == 0 else 0.9, ls="-" if rank == 0 else "--",
                 zorder=4 - min(rank, 3))
 
