@@ -118,7 +118,7 @@ def init_decode_pool(n):
 def decode_to_grid(buf, grid="main"):
     """Decode one GRIB2 message (regular lat/lon) onto a target grid ('main' 0.5, 'snd' 0.25 deg)."""
     if DECODE_POOL is not None:
-        return DECODE_POOL.submit(_decode, buf, grid).result()
+        return DECODE_POOL.submit(_decode, buf, grid).result(timeout=DECODE_WAIT_S)
     with _decode_lock:
         return _decode(buf, grid)
 
@@ -472,6 +472,19 @@ def _cam_handle(buf, sub):
             pass
 
 
+DECODE_WAIT_S = 600  # a decode that takes longer than this is stuck: fail the job (rerun fetches it) instead of hanging
+
+
+def decode_cam_safe(buf, use_max, sub=1):
+    """_decode_cam through the decode process pool, else under the eccodes lock. Download threads must never call
+    eccodes directly: it is not thread-safe, and REFS member jobs (up to 48 threads) did, which froze download passes
+    (5 Dec 2026: case 2026-11-02 and the Sat 5 Dec 12Z-REFS runs hung with 22 jobs never finishing)."""
+    if DECODE_POOL is not None:
+        return DECODE_POOL.submit(_decode_cam, buf, use_max, sub).result(timeout=DECODE_WAIT_S)
+    with _decode_lock:
+        return _decode_cam(buf, use_max, sub)
+
+
 def _decode_cam(buf, use_max, sub=1):
     """Lambert field -> 0.5 deg grid: mean of the points in each cell, or max (REFC / UH)."""
     h = _cam_handle(buf, sub)
@@ -541,7 +554,7 @@ def get_refs_member(model, init, fh, mem):
     for url, sp in groups:
         wanted = cam_ranges(http_get(url + ".idx").decode(), sp, fh, CAM_OPTIONAL | CAM_CD_OPTIONAL)
         for s, e, (key, sub) in wanted:
-            fields[key] = _decode_cam(http_get(url, (s, e)), key in CAM_MAX_KEYS, sub)
+            fields[key] = decode_cam_safe(http_get(url, (s, e)), key in CAM_MAX_KEYS, sub)
     if model == "refs":
         td = fields.pop("td2") - 273.15
         e = 6.112 * np.exp(17.67 * td / (td + 243.5))  # hPa
@@ -557,7 +570,7 @@ def get_cam(model, init, fh):
         base = model[:-4]
         url = RRFS_2D_URL(init, fh) if base == "rrfs" else CAM_URL[base](init, fh)
         wanted = cam_ranges(http_get(url + ".idx").decode(), CAM_SRH_FIELDS, fh, {"srh1"} if base == "nam12" else set())
-        return {"det": {key: _decode_cam(http_get(url, (s, e)), False, sub) for s, e, (key, sub) in wanted}}
+        return {"det": {key: decode_cam_safe(http_get(url, (s, e)), False, sub) for s, e, (key, sub) in wanted}}
     base, ci = model.replace("_ci", "").replace("_x", "").replace("_cd", "").replace("_lr", ""), model.endswith("_ci")
     cd = model.endswith("_cd")
     lr = model.endswith("_lr")
@@ -584,8 +597,7 @@ def get_cam(model, init, fh):
             blobs = dict(zip(rngs, ex.map(lambda r: http_get(url, r), rngs)))
         for s, e, (key, sub) in wanted:
             b, use_max = blobs[(s, e)], key in CAM_MAX_KEYS
-            fields[key] = (DECODE_POOL.submit(_decode_cam, b, use_max, sub).result() if DECODE_POOL is not None
-                           else _decode_cam(b, use_max, sub))
+            fields[key] = decode_cam_safe(b, use_max, sub)
     if base == "rrfs" and not ci and not cd and not lr:  # omega = -rho g w, rho = p / (Rd T)
         for lev in (500, 700):
             fields[f"w{lev}"] = (-(lev * 100.0) / (287.04 * fields[f"t{lev}"]) * 9.81 * fields[f"w{lev}"]).astype(np.float32)
@@ -643,7 +655,7 @@ def get_add(model, init, fh, mem=None):
             with ThreadPoolExecutor(8) as ex:
                 blobs = dict(zip(rngs, ex.map(lambda r: http_get(url, r), rngs)))
             for s, e, (key, sub, var) in wanted:
-                fields[key] = _decode_cam(blobs[(s, e)], var in ADD_MAX_VARS, sub)
+                fields[key] = decode_cam_safe(blobs[(s, e)], var in ADD_MAX_VARS, sub)
         else:
             fields.update(fetch_ranges(url, [(s, e, key) for s, e, (key, _, _) in wanted]))
     if not fields:

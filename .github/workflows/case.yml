@@ -71,15 +71,17 @@ jobs:
     env:
       POGS_CACHE: ${{ github.workspace }}/../pogs_cache  # main disk, not /tmp: GitHub now mounts /tmp as a 7.7 GB tmpfs (Disk quota exceeded, 1 Nov 2026)
       POGS_CASES: ${{ github.workspace }}/cases
-      MAIN_MODELS: gfs gefs hres eps hrrr rap rrfs refs eps_z  # NAM 3 km / NAM 12 km retired 3 Nov 2026
-      X_MODELS: gfs_x gefs_x hres_x eps_x hrrr_ci rap_ci rrfs_ci refs_ci
+      # NAM 3 km / NAM 12 km retired 3 Nov 2026; vanilla past-case reruns (POGS_USE_RETIRED=1) fetch them again (fix 4 Dec 2026:
+      # the 3 Dec Days 2+1 training batch had no NAM because these lists never included it)
+      MAIN_MODELS: ${{ inputs.vanilla == '1' && 'gfs gefs hres eps hrrr nam rap nam12 rrfs refs eps_z' || 'gfs gefs hres eps hrrr rap rrfs refs eps_z' }}
+      X_MODELS: ${{ inputs.vanilla == '1' && 'gfs_x gefs_x hres_x eps_x hrrr_ci nam_ci rap_ci nam12_ci nam12_x rrfs_ci refs_ci' || 'gfs_x gefs_x hres_x eps_x hrrr_ci rap_ci rrfs_ci refs_ci' }}
       # upper air: its own pass after main/x. Decode is the bottleneck on the 4-core runner (bench_download.py, 31 Oct:
       # download saturates ~125-140 MB/s at 32-64 threads; eccodes ~10 ms / field), so every pass uses all 4 decode procs.
       UA_MODELS: gfs_snd hres_snd gefs_pl eps_pl
       # add-on sets adopted 31 Oct 2026 (config.ADD_FIELDS); EPS add-on is the heavy one, so it gets its own pass
       ADD_MODELS: gfs_add gefs_add hres_add hrrr_add rap_add hrrr_sfc
       EPS_ADD: eps_add
-      SRH_MODELS: hrrr_srh rap_srh rrfs_srh refs_srh  # native helicity, only with srh=native
+      SRH_MODELS: ${{ inputs.vanilla == '1' && 'hrrr_srh nam_srh rap_srh nam12_srh rrfs_srh refs_srh' || 'hrrr_srh rap_srh rrfs_srh refs_srh' }}  # native helicity, only with srh=native
       CD_MODELS: hrrr_cd rap_cd rrfs_cd refs_cd nam_cd nam12_cd hrrr_lr rap_lr rrfs_lr refs_lr nam_lr nam12_lr  # cam_diag extras (2 m T/Td, MUCAPE; _lr: 850 mb T/Z for lapse rates, research/74); NAM sets only on vanilla reruns
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -114,6 +116,7 @@ jobs:
           ADD=""; if [ "${{ inputs.addons }}" != "0" ]; then ADD="$ADD_MODELS $EPS_ADD"; fi
           python -u r2_cache.py pull "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MAIN_MODELS $X_MODELS $UA_MODELS $ADD $PCL_MODELS
       - name: Model downloads for anything not in R2 (main fields and CI extras in parallel)
+        timeout-minutes: 75  # a stuck download fails here instead of holding a runner for 6 h (5 Dec 2026)
         run: |
           mkdir -p "cases/${{ inputs.date }}/logs"
           python -u download_case.py "${{ inputs.date }}" --leads ${{ inputs.leads }} --models $MAIN_MODELS \

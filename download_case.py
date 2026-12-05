@@ -72,6 +72,8 @@ def main():
     ap.add_argument("--decode-procs", type=int, default=8)
     ap.add_argument("--part", default="", help="K/N: only part K of N of each model's cycles (split download)")
     a = ap.parse_args()
+    import faulthandler  # a pass that runs long prints every thread's stack every 15 min, so a hang shows where it is
+    faulthandler.dump_traceback_later(900, repeat=True, file=sys.stderr)
     import fetch  # here, not at the top: case_tasks / part_filter stay importable without eccodes (prefetch plan)
     fetch.init_decode_pool(a.decode_procs)
     conv_day = datetime.strptime(a.date, "%Y-%m-%d")
