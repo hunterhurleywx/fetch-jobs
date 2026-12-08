@@ -1,13 +1,16 @@
 #!/bin/bash
 # Snowfall-total test run on the AWS machine (experimental). Started by aws/pipeline.sh when CAM_RUNS=snow.
-# LEADS carries the window: "<start YYYYMMDDHH> <end> <last NCEP init> <last ECMWF init>".
+# LEADS carries the window: "<start YYYYMMDDHH> <end> <last NCEP init> <last ECMWF init> [models|all] [grid|default] [days]",
+# e.g. Days 6-8 globals: "2026121312 2026121612 2026120806 2026120800 gfs,gefs,hres,eps 32,46,-106,-86,0.25 3".
 set -uo pipefail
 D="$DATE"
 O="cases/$D/output"
 L="cases/$D/logs"
 mkdir -p "$O" "$L"
-read -r S E LN LE <<< "$LEADS"
-echo "machine: $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB RAM; snow window $S-$E, last NCEP $LN, last EC $LE"
+read -r S E LN LE MODELS GRID NDAYS <<< "$LEADS"
+MODELS=${MODELS:-all}; NDAYS=${NDAYS:-0}
+if [ -n "${GRID:-}" ] && [ "$GRID" != "default" ]; then export SNOW_GRID="$GRID"; fi
+echo "machine: $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB RAM; snow window $S-$E, last NCEP $LN, last EC $LE;"   "models $MODELS, grid ${SNOW_GRID:-default}, days $NDAYS"
 step() {
   local name=$1; shift
   local t0=$(date +%s)
@@ -17,7 +20,7 @@ step() {
   return $s
 }
 step "snow fields, SLR methods, NBM, NOHRSC" timeout 2400 python -u snow/snow_case.py fetch --out "$O" --start "$S" --end "$E" \
-  --last-ncep "$LN" --last-ec "$LE" > "$L/snow_fetch.log" 2>&1
+  --last-ncep "$LN" --last-ec "$LE" --models "$MODELS" --days "$NDAYS" > "$L/snow_fetch.log" 2>&1
 s=$?; tail -n 25 "$L/snow_fetch.log"
 [ $s -ne 0 ] && exit $s
 

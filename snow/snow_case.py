@@ -25,7 +25,9 @@ import numpy as np
 import requests
 
 # ---------------------------------------------------------------------------------------------- target grid (0.1 deg)
-LAT0, LAT1, LON0, LON1, D = 35.0, 42.5, -96.0, -84.0, 0.1
+# SNOW_GRID="lat0,lat1,lon0,lon1,step" overrides the box (e.g. Days 6-8 globals: "32,46,-106,-86,0.25")
+_G = os.environ.get("SNOW_GRID", "").strip()
+LAT0, LAT1, LON0, LON1, D = tuple(float(x) for x in _G.split(",")) if _G else (35.0, 42.5, -96.0, -84.0, 0.1)
 LATS = np.round(np.arange(LAT0, LAT1 + 1e-6, D), 2)
 LONS = np.round(np.arange(LON0, LON1 + 1e-6, D), 2)
 NY, NX = len(LATS), len(LONS)
@@ -34,6 +36,14 @@ AGL = [300, 600, 900, 1200, 1500, 1800, 2100, 2400]          # Pletcher 2026 fea
 PRS_FULL = [1000, 950, 925, 900, 850, 800, 750, 700]        # T, Z, RH, U, V
 PRS_T = [600, 500]                                          # T only (Kuchera / MaxTAloft)
 STEP = {"aifs": 6}                                          # output interval (h) where not 3-hourly
+EC_3H_MAX = 144  # ECMWF open data (HRES / ENS 00/12Z) is 3-hourly to 144 h, then 6-hourly; 06/18Z runs stop at 144 h
+
+
+def step_of(m, init, end):
+    """Output step (h) used for model m's run `init` over a window ending at `end`."""
+    if m in ("hres", "eps") and (end - init).total_seconds() > EC_3H_MAX * 3600:
+        return 6
+    return STEP.get(m, 3)
 
 GFS = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 GEFS = "https://noaa-gefs-pds.s3.amazonaws.com"
@@ -372,8 +382,9 @@ def slr_methods(f, orog):
 
 
 # ---------------------------------------------------------------------------------------------- run plan
-def plan(start, end, last_ncep, last_ec):
-    """Runs before the event: synoptic cycles >= 6 h apart (severe-system rule), last 4 per model."""
+def plan(start, end, last_ncep, last_ec, models=None):
+    """Runs before the event: synoptic cycles >= 6 h apart (severe-system rule), last 4 per model. ECMWF 06/18Z
+    runs end at 144 h, so past that only 00/12Z runs are used (12 h apart). models: subset to fetch (None = all)."""
     def cycles(last, every, n, offset=0):
         c, out = last, []
         while len(out) < n:
@@ -382,18 +393,21 @@ def plan(start, end, last_ncep, last_ec):
             c -= timedelta(hours=1)
         return out[::-1]
     span = int((end - start).total_seconds() // 3600)
+    ec_every = 12 if (end - last_ec).total_seconds() > EC_3H_MAX * 3600 else 6
     p = {
         "gfs": cycles(last_ncep, 6, 4), "gefs": cycles(last_ncep, 6, 4),
         "hrrr": cycles(last_ncep, 6, 4), "rrfs": cycles(last_ncep, 6, 4), "refs": cycles(last_ncep, 6, 4),
         "rap": cycles(last_ncep - timedelta(hours=3), 6, 4, offset=3),   # 51-h RAP runs: 03/09/15/21Z
-        "hres": cycles(last_ec, 6, 4), "eps": cycles(last_ec, 6, 4), "aifs": cycles(last_ec, 6, 4),
+        "hres": cycles(last_ec, ec_every, 4), "eps": cycles(last_ec, ec_every, 4), "aifs": cycles(last_ec, 6, 4),
     }
+    if models:
+        p = {m: v for m, v in p.items() if m in models}
     mems = {"gefs": ["c00"] + [f"p{i:02d}" for i in range(1, 31)], "refs": [f"m{i:03d}" for i in range(1, 6)]}
     tasks = []
     for m, runs in p.items():
         for i in runs:
             h0 = int((start - i).total_seconds() // 3600)
-            for fh in range(h0, h0 + span + 1, STEP.get(m, 3)):
+            for fh in range(h0, h0 + span + 1, step_of(m, i, end)):
                 for mem in mems.get(m, [None]):
                     tasks.append((m, f"{i:%Y%m%d%H}", fh, mem))
     return p, tasks
@@ -425,7 +439,9 @@ def increments(acc, hours, var):
 
 def fetch_main(a):
     start, end = [datetime.strptime(x, "%Y%m%d%H") for x in (a.start, a.end)]
-    runs, tasks = plan(start, end, datetime.strptime(a.last_ncep, "%Y%m%d%H"), datetime.strptime(a.last_ec, "%Y%m%d%H"))
+    models = [x for x in (a.models or "").split(",") if x and x != "all"] or None
+    runs, tasks = plan(start, end, datetime.strptime(a.last_ncep, "%Y%m%d%H"), datetime.strptime(a.last_ec, "%Y%m%d%H"),
+                       models)
     os.makedirs(a.out, exist_ok=True)
     print(f"{len(tasks)} file-hour tasks; runs:", {m: [f"{r:%d/%HZ}" for r in v] for m, v in runs.items()}, flush=True)
     store = {}
@@ -459,13 +475,15 @@ def fetch_main(a):
     orog = np.zeros((NY, NX), np.float32) if orog is None else orog
 
     span = int((end - start).total_seconds() // 3600)
-    members, sw_store, keys, tabs, ids = {}, {}, [], [], []
+    ndays = a.days or 0  # > 0: also write one file per 24-h day of the window (snow_members_d0.npz ...)
+    members, sw_store, keys, tabs, ids, iday = {}, {}, [], [], [], {}
+    seg_members = [{} for _ in range(ndays)]
     meta = {"runs": {m: [f"{r:%Y%m%d%H}" for r in v] for m, v in runs.items()}, "missing": [],
-            "grid": [LAT0, LAT1, LON0, LON1, D], "window": [a.start, a.end]}
+            "grid": [LAT0, LAT1, LON0, LON1, D], "window": [a.start, a.end], "days": ndays}
     for (m, i, mem), byh in sorted(store.items()):
         init = datetime.strptime(i, "%Y%m%d%H")
         h0 = int((start - init).total_seconds() // 3600)
-        hours = list(range(h0, h0 + span + 1, STEP.get(m, 3)))
+        hours = list(range(h0, h0 + span + 1, step_of(m, init, end)))
         if any(h not in byh or "_missing" in byh[h] for h in hours):
             meta["missing"].append(f"{m}|{i}|{mem}")
             continue
@@ -502,24 +520,27 @@ def fetch_main(a):
             asn = {(int(k.split("|")[2]), int(k.split("|")[3])): v for h in hours for k, v in byh[h].items()
                    if k.startswith("acc|ASNOW")}
             ai = increments(asn, hours, "ASNOW") if asn else None
-            native = None if (ai is None or any(x is None for x in ai)) else sum(ai) * 39.3701  # m -> in
-        tot = {"qpf": sum(q) / 25.4, "swe": sum(swe) / 25.4}
-        acc_m = {}
+            native = None if (ai is None or any(x is None for x in ai)) else [x * 39.3701 for x in ai]  # m -> in
+        iv = {"qpf": [x / 25.4 for x in q], "swe": [x / 25.4 for x in swe]}  # per-interval (in)
         fe = []
         for k, h1_ in enumerate(hours[1:]):
             sl, ft = slr_methods(byh[h1_], orog)
             for name, arr in sl.items():
-                acc_m[name] = acc_m.get(name, 0) + swe[k] * arr / 25.4
+                iv.setdefault(f"snow_{name}", []).append(swe[k] * arr / 25.4)
             if ft is not None:
                 fe.append(ft)
-        tot.update({f"snow_{k}": v for k, v in acc_m.items()})
+        iv = {k: v for k, v in iv.items() if len(v) == len(hours) - 1}
         if native is not None:
-            tot["snow_native"] = native
+            iv["snow_native"] = native
         if m in ("hres", "eps", "aifs"):
-            tot["snow_native"] = sum(swe) * 10 / 25.4  # ECMWF sf at 10:1 (its own snow water, no density given)
+            iv["snow_native"] = [x * 10 / 25.4 for x in swe]  # ECMWF sf at 10:1 (its own snow water, no density given)
         key = f"{m}|{i}|{mem}"
-        for k, v in tot.items():
-            members[f"{key}|{k}"] = np.asarray(v, np.float32)
+        dk = np.array([(h1_ - h0 - 1) // 24 for h1_ in hours[1:]], np.int16)  # day of each interval
+        iday[key] = dk
+        for k, v in iv.items():
+            members[f"{key}|{k}"] = np.asarray(sum(v), np.float32)
+            for n in range(ndays):
+                seg_members[n][f"{key}|{k}"] = np.asarray(sum(x for x, d in zip(v, dk) if d == n), np.float32)
         sw_store[key] = np.array(swe, np.float32)  # (K, NY, NX) mm, to apply the RF / LR SLR later
         if len(fe) == len(hours) - 1:  # Pletcher features only where an interval has snow water > 0.01 mm
             kid = len(keys)
@@ -531,7 +552,10 @@ def fetch_main(a):
                     ids.append(np.c_[np.full(len(ii), kid), np.full(len(ii), k), ii].astype(np.int32))
         byh.clear()  # free memory as we go
     np.savez_compressed(os.path.join(a.out, "snow_members.npz"), **members)
+    for n in range(ndays):
+        np.savez_compressed(os.path.join(a.out, f"snow_members_d{n}.npz"), **seg_members[n])
     np.savez_compressed(os.path.join(a.out, "snow_water.npz"), **sw_store)
+    np.savez_compressed(os.path.join(a.out, "interval_day.npz"), **iday)
     if tabs:
         np.savez_compressed(os.path.join(a.out, "slr_features.npz"), X=np.concatenate(tabs), ids=np.concatenate(ids),
                             keys=np.array(keys))
@@ -547,7 +571,8 @@ def extras(a):
     start, end = [datetime.strptime(x, "%Y%m%d%H") for x in (a.start, a.end)]
     out = {}
     nbm_init = datetime.strptime(a.last_ncep, "%Y%m%d%H")
-    tot, ok = 0, True
+    tot, ok, byday = 0, True, {}
+    h_start = int((start - nbm_init).total_seconds() // 3600)
     for h in range(int((start - nbm_init).total_seconds() // 3600) + 6, int((end - nbm_init).total_seconds() // 3600) + 1, 6):
         url = f"{NBM}/blend.{nbm_init:%Y%m%d}/{nbm_init:%H}/core/blend.t{nbm_init:%H}z.core.f{h:03d}.co.grib2"
         try:
@@ -558,9 +583,14 @@ def extras(a):
                if var == "ASNOW" and span(desc, "acc") == (h - 6, h) and extra == ""]
         if not hit:
             ok = False; break
-        tot = tot + _decode(get(url, hit[0]))
+        x = _decode(get(url, hit[0]))
+        tot = tot + x
+        n = (h - h_start - 1) // 24
+        byday[n] = byday.get(n, 0) + x
     if ok:
         out["nbm_det"] = tot * 39.3701  # m -> in
+        for n, x in byday.items():
+            out[f"nbm_det_d{n}"] = x * 39.3701
     print("NBM:", "ok" if ok else "missing", flush=True)
     # NOHRSC 6-h analyses ending each 6 h through the window (NetCDF, inches? -> metres in v2 files)
     got = []
@@ -589,6 +619,9 @@ def finish(a):
     feats = np.load(os.path.join(a.out, "slr_features.npz"))
     keys, ids = list(feats["keys"]), feats["ids"]
     mem = dict(np.load(os.path.join(a.out, "snow_members.npz")))
+    ndays = json.load(open(os.path.join(a.out, "snow_meta.json"))).get("days", 0)
+    seg = [dict(np.load(os.path.join(a.out, f"snow_members_d{n}.npz"))) for n in range(ndays)]
+    iday = dict(np.load(os.path.join(a.out, "interval_day.npz"))) if ndays else {}
     order = np.argsort(ids[:, 0], kind="stable")
     bounds = np.searchsorted(ids[order, 0], np.arange(len(keys) + 1))
     for meth in ("rf", "lr"):
@@ -604,8 +637,15 @@ def finish(a):
             tot = np.zeros(NY * NX, np.float64)
             np.add.at(tot, cell, w * slr[sel] / 25.4)
             mem[f"{key}|snow_p{meth}"] = tot.reshape(NY, NX).astype(np.float32)
+            for n in range(ndays):
+                sel_n = iday[key][k] == n
+                tn = np.zeros(NY * NX, np.float64)
+                np.add.at(tn, cell[sel_n], (w * slr[sel] / 25.4)[sel_n])
+                seg[n][f"{key}|snow_p{meth}"] = tn.reshape(NY, NX).astype(np.float32)
         print(f"Pletcher {meth}: {len(keys)} members", flush=True)
     np.savez_compressed(os.path.join(a.out, "snow_members.npz"), **mem)
+    for n in range(ndays):
+        np.savez_compressed(os.path.join(a.out, f"snow_members_d{n}.npz"), **seg[n])
 
 
 if __name__ == "__main__":
@@ -617,6 +657,8 @@ if __name__ == "__main__":
     ap.add_argument("--last-ncep")
     ap.add_argument("--last-ec")
     ap.add_argument("--procs", type=int, default=0)
+    ap.add_argument("--models", default="", help="comma list, e.g. gfs,gefs,hres,eps (default: all nine)")
+    ap.add_argument("--days", type=int, default=0, help="also split the window into this many 24-h day files")
     a = ap.parse_args()
     if a.stage == "fetch":
         extras(a)
