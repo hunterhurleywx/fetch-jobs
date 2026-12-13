@@ -53,7 +53,11 @@ jobs:
           python -u verify_rust.py plan "$DATE" --leads $LEADS --per-model "$PER" ${MODELS:+--models $MODELS} --out tasks.json 2>&1 | tee log.txt
           POGS_RUST=0 python -u verify_rust.py run tasks.json --cache /tmp/cache_py 2>&1 | tee py_log.txt | grep -E "RUN|FAILED|missing|requested|pogsrs" | tee -a log.txt
           POGS_RUST=1 python -u verify_rust.py run tasks.json --cache /tmp/cache_rs 2>&1 | tee rs_log.txt | grep -E "RUN|FAILED|missing|requested|pogsrs" | tee -a log.txt
+          POGS_RUST=1 POGS_RS_PREFIX=0 python -u verify_rust.py run tasks.json --cache /tmp/cache_rs0 2>&1 | tee rs0_log.txt | grep -E "RUN|FAILED|missing|requested|pogsrs" | tee -a log.txt
+          echo "== compare: Rust prefix 0.55 vs Python" | tee -a log.txt
           python -u verify_rust.py compare /tmp/cache_py /tmp/cache_rs --out verify_report.json 2>&1 | tee -a log.txt
+          echo "== compare: Rust no prefix vs Python" | tee -a log.txt
+          python -u verify_rust.py compare /tmp/cache_py /tmp/cache_rs0 --out verify_report0.json 2>&1 | tail -n 1 | tee -a log.txt
           { echo '```'; cat log.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -63,5 +67,7 @@ jobs:
             log.txt
             py_log.txt
             rs_log.txt
+            rs0_log.txt
             verify_report.json
+            verify_report0.json
             tasks.json

@@ -75,8 +75,14 @@ async fn get(url: &str, s: u64, e: u64) -> Result<bytes::Bytes> {
                 return Err(Gone(format!("{url} {s}-{e}")).into());
             }
             Ok(r) if r.status().is_success() => {
+                // a range that runs past the end of the file (fetch.py asks for "start + 20 MB" for a file's last
+                // record) comes back short with Content-Range ".../<total>": accept it when it ends at the file end
+                let total = r.headers().get("content-range").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next()).and_then(|t| t.trim().parse::<u64>().ok());
                 if let Ok(b) = r.bytes().await {
-                    if b.len() as u64 == e - s + 1 {
+                    let got = b.len() as u64;
+                    let to_eof = got > 0 && got < e - s + 1 && total == Some(s + got);
+                    if got == e - s + 1 || to_eof {
                         N_REQ.fetch_add(1, Ordering::Relaxed);
                         N_BYTES.fetch_add(b.len() as u64, Ordering::Relaxed);
                         return Ok(b);
@@ -184,7 +190,9 @@ fn fetch_decode_ll_impl(url: &str, msgs: &[(u64, u64)], grid: &str, prefix_frac:
         let (parts, gs, body) = b?;
         for (s, e, i) in parts {
             let full = e == msgs[i].1;
-            pieces.push((i, body.slice((s - gs) as usize..=(e - gs) as usize), !full));
+            if body.is_empty() || (s - gs) as usize >= body.len() { bail!("empty body for {url} {s}-{e}"); }
+            let end = ((e - gs) as usize).min(body.len() - 1);  // a range past the end of the file was clamped
+            pieces.push((i, body.slice((s - gs) as usize..=end), !full));
         }
     }
     let decoded: Vec<(usize, Result<Vec<f32>>, bool)> = pieces.par_iter()
