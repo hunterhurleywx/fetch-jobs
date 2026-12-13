@@ -60,6 +60,18 @@ jobs:
           run $P py_decode --plan plan.json --threads $T --decoders $D
           run $R plan.json decode --threads $T --decoders $D --http1
           $P compare --plan plan.json --py py_verify.npy --rust rust_verify.bin --results results.jsonl 2>&1 | tee -a log.txt || true
+          PLAN=plan.json; RES=results.jsonl; LOG=log.txt; T1=$T; DEC=$D
+          # ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
+          run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
+          run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
+          run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
+          run $R "$PLAN" prefix --threads $T1 --decoders $DEC --http1
+          FRAC=$(grep '"rust_prefix_h1"' "$RES" | tail -1 | sed 's/^RESULT //' | python -c "import sys,json; r=json.load(sys.stdin); print(round(min(1.0, r['bytes_needed_fraction_p99'] + 0.03), 3))" 2>/dev/null || echo 0.6)
+          echo "prefix fetch fraction: $FRAC" | tee -a "$LOG"
+          run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 0
+          run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 131072
+          run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
+          run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 0
           cat summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()

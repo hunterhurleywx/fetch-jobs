@@ -9,6 +9,7 @@
 //! decode:   download everything first (untimed), then time decoding only: 1 thread on the first 500 messages,
 //!           `decoders` threads on all of them.
 //! Prints one JSON line of results. --verify writes the first `verify_n` cropped fields (plan order, f32 LE).
+mod prefix;
 use anyhow::{anyhow, bail, Result};
 use futures::{stream, StreamExt};
 use serde::Deserialize;
@@ -98,7 +99,15 @@ async fn fetch_all(p: &Arc<Plan>, threads: usize, http1: bool) -> Result<(Vec<(u
     Ok((msgs, bytes_total, retries.load(std::sync::atomic::Ordering::Relaxed), dt))
 }
 
-async fn full(p: Arc<Plan>, threads: usize, decoders: usize, http1: bool) -> Result<(serde_json::Value, Vec<Option<Vec<f32>>>)> {
+fn decode_early(buf: &[u8], p: &Plan, need: usize) -> Result<Vec<f32>> {
+    let parsed = prefix::parse(buf)?;
+    let (v, _) = prefix::decode_prefix(&parsed, need)?;
+    Ok(prefix::crop(&v, &p.rows, &p.cols, p.ni))
+}
+
+fn need_samples(p: &Plan) -> usize { (p.rows.iter().max().copied().unwrap_or(0) + 1) * p.ni }
+
+async fn full(p: Arc<Plan>, threads: usize, decoders: usize, http1: bool, early: bool) -> Result<(serde_json::Value, Vec<Option<Vec<f32>>>)> {
     let c = client(http1);
     let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(decoders).build()?);
@@ -118,7 +127,11 @@ async fn full(p: Arc<Plan>, threads: usize, decoders: usize, http1: bool) -> Res
                     let (tx, r) = oneshot::channel();
                     let p2 = p.clone();
                     let idx = offs[gi] + k;
-                    pool.spawn(move || { let out = decode(&b, &p2); drop(permit); let _ = tx.send((idx, out)); });
+                    pool.spawn(move || {
+                        let out = if early { decode_early(&b, &p2, need_samples(&p2)) } else { decode(&b, &p2) };
+                        drop(permit);
+                        let _ = tx.send((idx, out));
+                    });
                     rx.push(r);
                 }
                 let mut out = Vec::new();
@@ -159,14 +172,16 @@ async fn main() -> Result<()> {
     let decoders = opt("--decoders", 4);
     let http1 = args.iter().any(|a| a == "--http1");
     let verify_path = args.iter().position(|a| a == "--verify").and_then(|i| args.get(i + 1)).cloned();
-    let label = format!("rust_{mode}_{}", if http1 { "h1" } else { "h2" });
+    let early = args.iter().any(|a| a == "--early");
+    let optf = |name: &str, d: f64| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let label = format!("rust_{mode}{}_{}", if early { "_early" } else { "" }, if http1 { "h1" } else { "h2" });
     let result = match mode {
         "download" => {
             let (msgs, b, retries, dt) = fetch_all(&plan, threads, http1).await?;
             serde_json::json!({"seconds": dt, "bytes": b, "mb_s": b as f64 / 1e6 / dt, "messages": msgs.len(), "retries": retries})
         }
         "full" => {
-            let (j, verify) = full(plan.clone(), threads, decoders, http1).await?;
+            let (j, verify) = full(plan.clone(), threads, decoders, http1, early).await?;
             if let Some(path) = verify_path {
                 let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
                 for v in verify.iter() {
@@ -196,10 +211,157 @@ async fn main() -> Result<()> {
                 "pool_threads": decoders, "pool_seconds": s4, "pool_msgs_per_s": msgs.len() as f64 / s4,
                 "pool_mb_s": mb / s4, "pool_errors": errs, "messages": msgs.len()})
         }
-        _ => bail!("mode must be download|full|decode"),
+        "prefix" => prefix_mode(&plan, threads, decoders, http1).await?,
+        "prefixfetch" => prefix_fetch(plan.clone(), threads, decoders, optf("--frac", 0.5), opt("--gap", 0) as u64).await?,
+        _ => bail!("mode must be download|full|decode|prefix|prefixfetch"),
     };
     let mut out = serde_json::json!({"impl": label, "threads": threads, "decoders": decoders});
     out.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
     println!("RESULT {out}");
     Ok(())
+}
+
+
+fn pct(v: &mut Vec<f64>, q: f64) -> f64 {
+    if v.is_empty() { return f64::NAN; }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// Idea 1: early-stop decode. Correctness vs the full gribberish decode on EVERY message, bytes the decoder needs,
+/// and decode-only timing full vs early (1 thread on 500 messages, pool on all).
+async fn prefix_mode(p: &Arc<Plan>, threads: usize, decoders: usize, http1: bool) -> Result<serde_json::Value> {
+    let (msgs, _, _, _) = fetch_all(p, threads, http1).await?;
+    let need = need_samples(p);
+    let (mut maxdiff, mut mism, mut errs, mut first_err) = (0f64, 0usize, 0usize, String::new());
+    let (mut fr, mut need_bytes, mut tot_bytes) = (Vec::new(), 0usize, 0usize);
+    for (_, b) in &msgs {
+        let r = prefix::parse(b).and_then(|pp| { let (v, used) = prefix::decode_prefix(&pp, need)?; Ok((pp.data_off, v, used)) });
+        match r {
+            Ok((off, v, used)) => {
+                let pc = prefix::crop(&v, &p.rows, &p.cols, p.ni);
+                let fc = decode(b, p)?;
+                for (a, c) in pc.iter().zip(fc.iter()) {
+                    let dd = (*a as f64 - *c as f64).abs();
+                    if dd > maxdiff { maxdiff = dd; }
+                    if a.to_bits() != c.to_bits() { mism += 1; }
+                }
+                need_bytes += off + used;
+                tot_bytes += b.len();
+                fr.push((off + used) as f64 / b.len() as f64);
+            }
+            Err(e) => { errs += 1; if first_err.is_empty() { first_err = e.to_string(); } }
+        }
+    }
+    let n1 = msgs.len().min(500);
+    let t = Instant::now();
+    for (_, b) in &msgs[..n1] { let _ = decode(b, p); }
+    let full1 = 1000.0 * t.elapsed().as_secs_f64() / n1 as f64;
+    let t = Instant::now();
+    for (_, b) in &msgs[..n1] { let _ = decode_early(b, p, need); }
+    let early1 = 1000.0 * t.elapsed().as_secs_f64() / n1 as f64;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(decoders).build()?;
+    use rayon::prelude::*;
+    let t = Instant::now();
+    pool.install(|| msgs.par_iter().for_each(|(_, b)| { let _ = decode(b, p); }));
+    let fullp = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    pool.install(|| msgs.par_iter().for_each(|(_, b)| { let _ = decode_early(b, p, need); }));
+    let earlyp = t.elapsed().as_secs_f64();
+    let n = msgs.len() as f64;
+    Ok(serde_json::json!({"messages": msgs.len(), "need_samples": need, "field_samples": p.ni * p.nj,
+        "sample_fraction": need as f64 / (p.ni * p.nj) as f64, "prefix_errors": errs, "first_error": first_err,
+        "max_abs_diff_vs_full": maxdiff, "values_not_bit_identical": mism,
+        "bytes_needed_fraction_total": need_bytes as f64 / tot_bytes.max(1) as f64,
+        "bytes_needed_fraction_p50": pct(&mut fr.clone(), 0.5), "bytes_needed_fraction_p90": pct(&mut fr.clone(), 0.9),
+        "bytes_needed_fraction_p99": pct(&mut fr.clone(), 0.99), "bytes_needed_fraction_max": pct(&mut fr, 1.0),
+        "full_ms_per_field_1thread": full1, "early_ms_per_field_1thread": early1,
+        "full_pool_msgs_per_s": n / fullp, "early_pool_msgs_per_s": n / earlyp, "pool_threads": decoders}))
+}
+
+/// Idea 2: fetch only the first `frac` of every message (+ 2 KB), coalesce with hole <= `gap` (cap 32 MB), decode
+/// early-stop as bodies arrive; any message whose prefix was too short is fetched whole and decoded again.
+async fn prefix_fetch(p: Arc<Plan>, threads: usize, decoders: usize, frac: f64, gap: u64) -> Result<serde_json::Value> {
+    let need = need_samples(&p);
+    let offs = offsets(&p);
+    // (url, start, prefix_end, full_end, idx), coalesced per url
+    let mut parts: Vec<(usize, u64, u64, u64, usize)> = Vec::new(); // (url index, s, pe, e, idx)
+    let mut urls: Vec<String> = Vec::new();
+    for (gi, g) in p.groups.iter().enumerate() {
+        let ui = match urls.iter().position(|u| *u == g.url) { Some(i) => i, None => { urls.push(g.url.clone()); urls.len() - 1 } };
+        for (k, &(s, e)) in g.parts.iter().enumerate() {
+            let len = e - s + 1;
+            let pe = (s + (len as f64 * frac).ceil() as u64 + 2048).min(e);
+            parts.push((ui, s, pe, e, offs[gi] + k));
+        }
+    }
+    parts.sort_by_key(|x| (x.0, x.1));
+    let mut groups: Vec<(usize, u64, u64, Vec<(u64, u64, u64, usize)>)> = Vec::new();
+    for (ui, s, pe, e, idx) in parts {
+        if let Some(last) = groups.last_mut() {
+            if last.0 == ui && s <= last.2 + 1 + gap && pe.max(last.2) - last.1 + 1 <= 32_000_000 {
+                last.2 = last.2.max(pe);
+                last.3.push((s, pe, e, idx));
+                continue;
+            }
+        }
+        groups.push((ui, s, pe, vec![(s, pe, e, idx)]));
+    }
+    let n_req = groups.len();
+    let req_bytes: u64 = groups.iter().map(|g| g.2 - g.1 + 1).sum();
+    let c = client(true);
+    let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(decoders).build()?);
+    let backlog = Arc::new(Semaphore::new(256));
+    let urls = Arc::new(urls);
+    let t = Instant::now();
+    let res: Vec<Result<Vec<(usize, u64, u64, bool)>>> = stream::iter(groups.into_iter())
+        .map(|(ui, gs, ge, ps)| {
+            let (c, p, r, pool, backlog, urls) = (c.clone(), p.clone(), retries.clone(), pool.clone(), backlog.clone(), urls.clone());
+            async move {
+                let body = get(&c, &urls[ui], gs, ge, &r).await?;
+                let mut rx = Vec::new();
+                for (s, pe, e, idx) in ps {
+                    let b = body.slice((s - gs) as usize..=(pe - gs) as usize);
+                    let permit = backlog.clone().acquire_owned().await?;
+                    let (tx, rr) = oneshot::channel();
+                    let p2 = p.clone();
+                    pool.spawn(move || { let ok = decode_early(&b, &p2, need).is_ok(); drop(permit); let _ = tx.send((idx, s, e, ok)); });
+                    rx.push(rr);
+                }
+                let mut out = Vec::new();
+                for rr in rx { out.push(rr.await?); }
+                Ok(out)
+            }
+        })
+        .buffer_unordered(threads)
+        .collect()
+        .await;
+    let mut redo: Vec<(u64, u64, usize)> = Vec::new();
+    let mut ok_n = 0usize;
+    let offs_ref = &offs;
+    let idx_url: std::collections::HashMap<usize, String> = p.groups.iter().enumerate()
+        .flat_map(|(gi, g)| (0..g.parts.len()).map(move |k| (offs_ref[gi] + k, g.url.clone())))
+        .collect();
+    for r in res {
+        for (idx, s, e, ok) in r? { if ok { ok_n += 1 } else { redo.push((s, e, idx)) } }
+    }
+    let t_first = t.elapsed().as_secs_f64();
+    let redo_n = redo.len();
+    let redo_bytes: u64 = redo.iter().map(|x| x.1 - x.0 + 1).sum();
+    let fixed: Vec<Result<bool>> = stream::iter(redo.into_iter())
+        .map(|(s, e, idx)| {
+            let (c, p, r, url) = (c.clone(), p.clone(), retries.clone(), idx_url[&idx].clone());
+            async move { let b = get(&c, &url, s, e, &r).await?; Ok(decode_early(&b, &p, need).is_ok()) }
+        })
+        .buffer_unordered(threads)
+        .collect()
+        .await;
+    let fixed_ok = fixed.iter().filter(|x| matches!(x, Ok(true))).count();
+    let dt = t.elapsed().as_secs_f64();
+    let total_bytes = req_bytes + redo_bytes;
+    Ok(serde_json::json!({"frac": frac, "gap": gap, "requests": n_req, "seconds": dt, "first_pass_seconds": t_first,
+        "bytes": total_bytes, "mb_s": total_bytes as f64 / 1e6 / dt, "messages": ok_n + redo_n, "decoded": ok_n + fixed_ok,
+        "decode_errors": redo_n - fixed_ok, "refetched": redo_n, "refetch_bytes": redo_bytes,
+        "msgs_per_s": (ok_n + fixed_ok) as f64 / dt, "retries": retries.load(std::sync::atomic::Ordering::Relaxed)}))
 }

@@ -43,6 +43,19 @@ T1=${THREADS%% *}
 run $P py_decode --plan "$O/plan.json" --threads $T1 --decoders $DEC
 run $R "$O/plan.json" decode --threads $T1 --decoders $DEC --http1
 $P compare --plan "$O/plan.json" --py "$O/py_verify.npy" --rust "$O/rust_verify.bin" --results "$RES" 2>&1 | tee -a "$O/log.txt"
+PLAN="$O/plan.json"; LOG="$O/log.txt"
+# ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
+run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
+run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
+run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
+run $R "$PLAN" prefix --threads $T1 --decoders $DEC --http1
+FRAC=$(grep '"rust_prefix_h1"' "$RES" | tail -1 | sed 's/^RESULT //' | python -c "import sys,json; r=json.load(sys.stdin); print(round(min(1.0, r['bytes_needed_fraction_p99'] + 0.03), 3))" 2>/dev/null || echo 0.6)
+echo "prefix fetch fraction: $FRAC" | tee -a "$LOG"
+run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 0
+run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 131072
+run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
+run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 0
+
 mv summary.md "$O/" 2>/dev/null
 rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"
 exit 0
