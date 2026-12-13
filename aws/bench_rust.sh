@@ -56,6 +56,11 @@ run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 1310
 run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
 run $R "$PLAN" prefixfetch --threads $T1 --decoders $DEC --frac $FRAC --gap 0
 
+# small prefix requests are latency-bound: more in flight
+run $R "$PLAN" prefixfetch --threads 128 --decoders $DEC --frac $FRAC --gap 0
+run $R "$PLAN" prefixfetch --threads 256 --decoders $DEC --frac $FRAC --gap 0
+run $R "$PLAN" full --threads 128 --decoders $DEC --http1 --early
+run $R "$PLAN" prefixfetch --threads 256 --decoders $DEC --frac $FRAC --gap 0
 mv summary.md "$O/" 2>/dev/null
 rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"
 exit 0
