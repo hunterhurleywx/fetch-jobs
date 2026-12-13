@@ -25,6 +25,9 @@
 !/cape_diag.py
 !/bench_download.py
 !/bench/
+!/pogsrs/
+!/verify_rust.py
+!/r2_archive.py
 !/cam_snap.py
 !/nam_signal.py
 !/sfc_fields.py

@@ -59,10 +59,43 @@ class PartialFetch(Exception):
         self.done, self.failed = done, failed
 
 
+# ---------------------------------------------------------------------------
+# Rust engine (research/87): POGS_RUST=1 and an importable `pogsrs` -> byte ranges are downloaded and decoded in Rust
+# (ECMWF / GFS / GEFS: merged or prefix-only ranges + early-stop CCSDS decode; CAMs: decode + 0.5 deg binning).
+# Selection, assembly, missing-data rules and the cache stay in Python; any Rust error falls back to the Python path.
+# ---------------------------------------------------------------------------
+RS = None
+RS_PREFIX = float(os.environ.get("POGS_RS_PREFIX", 0.55))  # fraction of each ECMWF message fetched first (bench p99 0.47)
+_rs_logged = set()
+_lam_lock = threading.Lock()
+
+
+def _rs_init():
+    global RS
+    if os.environ.get("POGS_RUST", "0") != "1":
+        return
+    try:
+        import pogsrs
+        for g, (la, lo) in GRIDS.items():
+            pogsrs.set_grid(g, np.asarray(la, np.float64), np.asarray(lo, np.float64))
+        RS = pogsrs
+    except Exception as e:  # noqa: BLE001
+        print(f"pogsrs unavailable ({e!r}); using the Python download path", flush=True)
+
+
+def _rs_fallback(where, e):
+    if where not in _rs_logged:
+        _rs_logged.add(where)
+        print(f"pogsrs {where} failed, Python path used instead: {e!r:.300}", flush=True)
+
+
 def _session():
     if not hasattr(_local, "s"):
         _local.s = requests.Session()
     return _local.s
+
+
+_rs_init()
 
 
 def http_get(url, rng=None, max_tries=8):
@@ -156,6 +189,15 @@ def _merge(ranges):
 
 def fetch_ranges(url, wanted, grid="main"):
     """wanted: list of (start, end, key). Returns {key: grid array}."""
+    if RS is not None:
+        try:
+            order = sorted(wanted)  # same order as _merge: a repeated key keeps the later message
+            arrs = RS.fetch_decode_ll(url, [(s, e) for s, e, _ in order], grid, 0.0, 0, 64_000_000)
+            return {key: a for (_, _, key), a in zip(order, arrs)}
+        except RS.NotFound as e:
+            raise Missing(str(e))
+        except Exception as e:  # noqa: BLE001
+            _rs_fallback("fetch_ranges", e)
     fields = {}
     for start, end, parts in _merge(wanted):
         blob = http_get(url, (start, end))
@@ -383,6 +425,23 @@ def get_ecmwf_merged(url, want, grid, pool):
     them on `pool`, and returns {member: {key: field}} exactly as fetch_ranges would per member (same bytes per message,
     same decode, same key order). A 403/404 on any request raises Missing (the step is missing, as before). Any other
     failed request: the complete members are returned inside PartialFetch and the rest stay uncached."""
+    if RS is not None:
+        try:
+            ranges, slots = [], []
+            for m, wanted in want.items():
+                for s, e, key in sorted(wanted):  # same order as below: a repeated key keeps the later message
+                    ranges.append((s, e))
+                    slots.append((m, key))
+            prefix = RS_PREFIX if 0 < RS_PREFIX < 1 else 0.0
+            arrs = RS.fetch_decode_ll(url, ranges, grid, prefix, 0 if prefix else EC_MERGE_GAP, EC_MERGE_MAX)
+            out = {m: {} for m in want}
+            for (m, key), a in zip(slots, arrs):
+                out[m][key] = a
+            return out
+        except RS.NotFound as e:
+            raise Missing(str(e))
+        except Exception as e:  # noqa: BLE001
+            _rs_fallback("ecmwf", e)
     msgs, order = [], {}
     for m, wanted in want.items():
         order[m] = sorted(wanted)  # fetch_ranges' order: by offset; a repeated key keeps the later message
@@ -475,10 +534,40 @@ def _cam_handle(buf, sub):
 DECODE_WAIT_S = 600  # a decode that takes longer than this is stuck: fail the job (rerun fetches it) instead of hanging
 
 
+def _lam_cells(buf):
+    """Point -> 0.5 deg cell index of a Lambert CAM grid (-1 = outside), exactly as _decode_cam builds _lam_map."""
+    h = _cam_handle(buf, 1)
+    try:
+        lat = eccodes.codes_get_array(h, "latitudes")
+        lon = eccodes.codes_get_array(h, "longitudes")
+    finally:
+        eccodes.codes_release(h)
+    lon = np.where(lon > 180, lon - 360, lon)
+    ti = np.rint((lat - GRID_LATS[0]) / 0.5).astype(int)
+    tj = np.rint((lon - GRID_LONS[0]) / 0.5).astype(int)
+    ok = (ti >= 0) & (ti < len(GRID_LATS)) & (tj >= 0) & (tj < len(GRID_LONS))
+    return np.where(ok, ti * len(GRID_LONS) + tj, -1).astype(np.int64)
+
+
 def decode_cam_safe(buf, use_max, sub=1):
     """_decode_cam through the decode process pool, else under the eccodes lock. Download threads must never call
     eccodes directly: it is not thread-safe, and REFS member jobs (up to 48 threads) did, which froze download passes
     (5 Dec 2026: case 2026-11-02 and the Sat 5 Dec 12Z-REFS runs hung with 22 jobs never finishing)."""
+    if RS is not None and sub == 1:  # Rust: thread-safe decode + binning; the grid's cell map comes from eccodes once
+        try:
+            k = RS.lam_key(buf)
+            if not RS.has_lam(k):
+                with _lam_lock:
+                    if not RS.has_lam(k):
+                        if DECODE_POOL is not None:
+                            cell = DECODE_POOL.submit(_lam_cells, buf).result(timeout=DECODE_WAIT_S)
+                        else:
+                            with _decode_lock:
+                                cell = _lam_cells(buf)
+                        RS.register_lam(k, cell, len(GRID_LATS), len(GRID_LONS))
+            return RS.decode_lam(buf, k, use_max)
+        except Exception as e:  # noqa: BLE001
+            _rs_fallback("cam", e)
     if DECODE_POOL is not None:
         return DECODE_POOL.submit(_decode_cam, buf, use_max, sub).result(timeout=DECODE_WAIT_S)
     with _decode_lock:
@@ -836,10 +925,13 @@ def download_all(tasks, ncep_workers=24, ec_workers=8, log=print):
             log(f"  FAILED: {model} {init:%Y%m%d%H} f{fh:03d} {mem or ''}: {e}")
         if done % 50 == 0 or done == len(futs):
             el = time.time() - t0
-            log(f"  {done}/{len(futs)} jobs  {STATS['bytes'] / 1e9:.2f} GB  "
-                f"{STATS['bytes'] / 1e6 / max(el, 1):.1f} MB/s  retries={STATS['retries']}  {el / 60:.1f} min")
+            nb = STATS["bytes"] + (RS.stats()["bytes"] if RS is not None else 0)
+            log(f"  {done}/{len(futs)} jobs  {nb / 1e9:.2f} GB  "
+                f"{nb / 1e6 / max(el, 1):.1f} MB/s  retries={STATS['retries']}  {el / 60:.1f} min")
     for p in (ncep_pool, ec_pool, ec_member_pool):
         p.shutdown()
+    if RS is not None:
+        log(f"  pogsrs (Rust engine): {RS.stats()}")
     if STATS["ec_msgs"]:
         log(f"  ECMWF merged ranges: {STATS['ec_msgs']} messages in {STATS['ec_groups']} requests, "
             f"{STATS['ec_group_bytes'] / 1e9:.2f} GB requested for {STATS['ec_msg_bytes'] / 1e9:.2f} GB of messages "

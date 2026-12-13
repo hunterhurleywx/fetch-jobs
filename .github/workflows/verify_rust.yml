@@ -1,0 +1,67 @@
+name: verify-rust
+run-name: verify rust engine ${{ inputs.date }} leads ${{ inputs.leads }} x${{ inputs.per_model }}
+# research/87 gate: build pogsrs (Rust), download the same model steps with the Python path and with pogsrs into two
+# caches, compare every array. Free ubuntu-latest runner; nothing cached to R2 or pushed.
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "convective day YYYY-MM-DD"
+        required: true
+      leads:
+        default: "4 2 1"
+      per_model:
+        description: "model-steps per set"
+        default: "6"
+      models:
+        description: "sets (empty = all of verify_rust.ALL_SETS)"
+        default: ""
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt scipy pandas shapely boto3 maturin
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            pogsrs/target
+          key: pogsrs-${{ runner.os }}-${{ hashFiles('pogsrs/Cargo.toml', 'pogsrs/src/**') }}
+          restore-keys: pogsrs-${{ runner.os }}-
+      - name: build pogsrs
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          (cd pogsrs && maturin build --release 2>&1 | tail -n 30)
+          pip install pogsrs/target/wheels/*.whl
+          python -c "import pogsrs; print('pogsrs ok', pogsrs.stats())"
+          echo "build took $(( $(date +%s) - start )) s"
+      - name: verify
+        env:
+          DATE: ${{ inputs.date }}
+          LEADS: ${{ inputs.leads }}
+          PER: ${{ inputs.per_model }}
+          MODELS: ${{ inputs.models }}
+        run: |
+          set -o pipefail
+          python -u verify_rust.py plan "$DATE" --leads $LEADS --per-model "$PER" ${MODELS:+--models $MODELS} --out tasks.json 2>&1 | tee log.txt
+          POGS_RUST=0 python -u verify_rust.py run tasks.json --cache /tmp/cache_py 2>&1 | tee py_log.txt | grep -E "RUN|FAILED|missing|requested|pogsrs" | tee -a log.txt
+          POGS_RUST=1 python -u verify_rust.py run tasks.json --cache /tmp/cache_rs 2>&1 | tee rs_log.txt | grep -E "RUN|FAILED|missing|requested|pogsrs" | tee -a log.txt
+          python -u verify_rust.py compare /tmp/cache_py /tmp/cache_rs --out verify_report.json 2>&1 | tee -a log.txt
+          { echo '```'; cat log.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-rust
+          path: |
+            log.txt
+            py_log.txt
+            rs_log.txt
+            verify_report.json
+            tasks.json
