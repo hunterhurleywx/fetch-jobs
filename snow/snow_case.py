@@ -39,6 +39,34 @@ STEP = {"aifs": 6}                                          # output interval (h
 EC_3H_MAX = 144  # ECMWF open data (HRES / ENS 00/12Z) is 3-hourly to 144 h, then 6-hourly; 06/18Z runs stop at 144 h
 
 
+CAMS = ("hrrr", "rap", "rrfs", "refs")
+
+
+def max_fh(m, init):
+    """Longest forecast hour a run has (hourly HRRR/RAP/RRFS runs are short)."""
+    if m == "hrrr":
+        return 48 if init.hour % 6 == 0 else 18
+    if m == "rap":
+        return 51 if init.hour % 6 == 3 else 21
+    if m == "rrfs":
+        return 84 if init.hour % 6 == 0 else 18
+    if m == "refs":
+        return 60
+    if m in ("hres", "eps"):
+        return 360 if init.hour in (0, 12) else 144
+    return 384
+
+
+def parse_cycles(txt):
+    """'hrrr:2026121312,2026121313;rap:2026121309' -> {model: [datetime, ...]} (explicit runs, like severe --cam-runs)."""
+    out = {}
+    for part in (txt or "").split(";"):
+        if ":" in part:
+            m, cs = part.split(":", 1)
+            out[m.strip()] = sorted(datetime.strptime(c.strip(), "%Y%m%d%H") for c in cs.split(",") if c.strip())
+    return out
+
+
 def step_of(m, init, end):
     """Output step (h) used for model m's run `init` over a window ending at `end`."""
     if m in ("hres", "eps") and (end - init).total_seconds() > EC_3H_MAX * 3600:
@@ -382,7 +410,7 @@ def slr_methods(f, orog):
 
 
 # ---------------------------------------------------------------------------------------------- run plan
-def plan(start, end, last_ncep, last_ec, models=None):
+def plan(start, end, last_ncep, last_ec, models=None, cycles_override=None):
     """Runs before the event: synoptic cycles >= 6 h apart (severe-system rule), last 4 per model. ECMWF 06/18Z
     runs end at 144 h, so past that only 00/12Z runs are used (12 h apart). models: subset to fetch (None = all)."""
     def cycles(last, every, n, offset=0):
@@ -402,12 +430,16 @@ def plan(start, end, last_ncep, last_ec, models=None):
     }
     if models:
         p = {m: v for m, v in p.items() if m in models}
+    for m, v in (cycles_override or {}).items():  # explicit run lists (hourly HRRR / RAP etc.)
+        p[m] = v
     mems = {"gefs": ["c00"] + [f"p{i:02d}" for i in range(1, 31)], "refs": [f"m{i:03d}" for i in range(1, 6)]}
     tasks = []
     for m, runs in p.items():
         for i in runs:
             h0 = int((start - i).total_seconds() // 3600)
             for fh in range(h0, h0 + span + 1, step_of(m, i, end)):
+                if fh < 0 or fh > max_fh(m, i):  # before init / beyond the run: gap-filled later (CAMs) or dropped
+                    continue
                 for mem in mems.get(m, [None]):
                     tasks.append((m, f"{i:%Y%m%d%H}", fh, mem))
     return p, tasks
@@ -441,7 +473,7 @@ def fetch_main(a):
     start, end = [datetime.strptime(x, "%Y%m%d%H") for x in (a.start, a.end)]
     models = [x for x in (a.models or "").split(",") if x and x != "all"] or None
     runs, tasks = plan(start, end, datetime.strptime(a.last_ncep, "%Y%m%d%H"), datetime.strptime(a.last_ec, "%Y%m%d%H"),
-                       models)
+                       models, parse_cycles(getattr(a, "cycles", "")))
     os.makedirs(a.out, exist_ok=True)
     print(f"{len(tasks)} file-hour tasks; runs:", {m: [f"{r:%d/%HZ}" for r in v] for m, v in runs.items()}, flush=True)
     store = {}
@@ -480,10 +512,22 @@ def fetch_main(a):
     seg_members = [{} for _ in range(ndays)]
     meta = {"runs": {m: [f"{r:%Y%m%d%H}" for r in v] for m, v in runs.items()}, "missing": [],
             "grid": [LAT0, LAT1, LON0, LON1, D], "window": [a.start, a.end], "days": ndays}
-    for (m, i, mem), byh in sorted(store.items()):
+    donors = {}  # model -> {init: iv over the full window} (full-coverage CAM runs, member "det" or m001)
+    meta["gapfilled"] = {}
+
+    def layout(m, i):
         init = datetime.strptime(i, "%Y%m%d%H")
         h0 = int((start - init).total_seconds() // 3600)
-        hours = list(range(h0, h0 + span + 1, step_of(m, init, end)))
+        hours_all = list(range(h0, h0 + span + 1, step_of(m, init, end)))
+        return init, h0, hours_all, [h for h in hours_all if 0 <= h <= max_fh(m, init)]
+
+    order = sorted(store.items(), key=lambda kv: (layout(kv[0][0], kv[0][1])[2] != layout(kv[0][0], kv[0][1])[3], kv[0]))
+    for (m, i, mem), byh in order:
+        init, h0, hours_all, hours = layout(m, i)
+        partial = hours != hours_all
+        if partial and not (m in CAMS and len(hours) >= 2 and (len(hours) - 1) >= 0.5 * (len(hours_all) - 1)):
+            meta["missing"].append(f"{m}|{i}|{mem}|range")
+            continue
         if any(h not in byh or "_missing" in byh[h] for h in hours):
             meta["missing"].append(f"{m}|{i}|{mem}")
             continue
@@ -535,14 +579,31 @@ def fetch_main(a):
         if m in ("hres", "eps", "aifs"):
             iv["snow_native"] = [x * 10 / 25.4 for x in swe]  # ECMWF sf at 10:1 (its own snow water, no density given)
         key = f"{m}|{i}|{mem}"
-        dk = np.array([(h1_ - h0 - 1) // 24 for h1_ in hours[1:]], np.int16)  # day of each interval
+        if partial:  # time-lagged CAM run: own intervals + the newest full run of the same model for the rest
+            cand = donors.get(m, {})
+            dn = max([d for d in cand if d <= init] or list(cand) or [None], key=lambda d: d or datetime.min)
+            if dn is None:
+                meta["missing"].append(f"{m}|{i}|{mem}|nodonor"); continue
+            off = hours_all.index(hours[0])
+            full = {}
+            for name, dv in cand[dn].items():
+                if name not in iv:
+                    continue
+                full[name] = [iv[name][k - off] if off <= k < off + len(hours) - 1 else dv[k] for k in range(len(hours_all) - 1)]
+            iv = full
+            meta["gapfilled"][key] = {"donor": f"{dn:%Y%m%d%H}", "own_intervals": len(hours) - 1, "of": len(hours_all) - 1}
+            fe = []  # no Pletcher features for gap-filled runs (CAMs use their own snowfall)
+        elif m in CAMS and mem in ("det", "m001", None):
+            donors.setdefault(m, {})[init] = {k: list(v) for k, v in iv.items()}
+        dk = np.array([(h1_ - h0 - 1) // 24 for h1_ in hours_all[1:]], np.int16)  # day of each interval
         iday[key] = dk
         for k, v in iv.items():
             members[f"{key}|{k}"] = np.asarray(sum(v), np.float32)
             for n in range(ndays):
                 seg_members[n][f"{key}|{k}"] = np.asarray(sum(x for x, d in zip(v, dk) if d == n), np.float32)
-        sw_store[key] = np.array(swe, np.float32)  # (K, NY, NX) mm, to apply the RF / LR SLR later
-        if len(fe) == len(hours) - 1:  # Pletcher features only where an interval has snow water > 0.01 mm
+        if not partial:
+            sw_store[key] = np.array(swe, np.float32)  # (K, NY, NX) mm, to apply the RF / LR SLR later
+        if not partial and len(fe) == len(hours) - 1:  # Pletcher features only where an interval has snow water > 0.01 mm
             kid = len(keys)
             keys.append(key)
             for k in range(len(fe)):
@@ -659,6 +720,8 @@ if __name__ == "__main__":
     ap.add_argument("--procs", type=int, default=0)
     ap.add_argument("--models", default="", help="comma list, e.g. gfs,gefs,hres,eps (default: all nine)")
     ap.add_argument("--days", type=int, default=0, help="also split the window into this many 24-h day files")
+    ap.add_argument("--cycles", default="", help='explicit runs, e.g. "hrrr:2026121312,2026121313;rap:2026121309" '
+                    '(hourly HRRR/RAP reach 18/21 h: gap-filled from the newest full run of the same model)')
     a = ap.parse_args()
     if a.stage == "fetch":
         extras(a)
