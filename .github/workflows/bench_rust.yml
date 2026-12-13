@@ -1,0 +1,71 @@
+name: bench-rust
+run-name: bench rust vs python eps_pl ${{ inputs.init }} f${{ inputs.steps }}
+# research/87: ECMWF ENS eps_pl download + decode. Our production Python path (fetch.coalesce + fetch.fetch_group +
+# fetch._decode in a 4-process pool) vs a Rust program (reqwest/tokio + gribberish/libaec) replaying the SAME merged
+# byte ranges. One ubuntu-latest runner, nothing cached or pushed. Results: job summary + artifact "bench-rust-results".
+on:
+  workflow_dispatch:
+    inputs:
+      init:
+        description: "ENS run YYYYMMDDHH (must be on the Google mirror)"
+        required: true
+      steps:
+        default: "72 96 120"
+      threads:
+        description: "concurrent requests (production UA pass: 48)"
+        default: "48"
+      decoders:
+        description: "decode processes / threads (production on GitHub: 4)"
+        default: "4"
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: machine
+        run: |
+          nproc; free -g; cargo --version; cmake --version | head -1; clang --version | head -1 || true
+      - name: build rust
+        run: |
+          cd bench/rust_eps
+          start=$(date +%s); cargo build --release 2>&1 | tail -n 5; echo "build took $(( $(date +%s) - start )) s"
+      - name: bench
+        env:
+          INIT: ${{ inputs.init }}
+          STEPS: ${{ inputs.steps }}
+          T: ${{ inputs.threads }}
+          D: ${{ inputs.decoders }}
+        run: |
+          R=bench/rust_eps/target/release/rust_eps
+          P="python -u bench/bench_rust_eps.py"
+          run() { echo ">> $*" | tee -a log.txt; "$@" 2>&1 | tee -a log.txt | grep '^RESULT' >> results.jsonl || echo "!! failed: $*" | tee -a log.txt; }
+          $P plan --init "$INIT" --steps $STEPS --out plan.json 2>&1 | tee -a log.txt
+          # full download + decode, alternating order (A B B A) so network luck doesn't favour either side
+          run $P py_full --plan plan.json --threads $T --decoders $D --verify py_verify.npy
+          run $R plan.json full --threads $T --decoders $D --http1 --verify rust_verify.bin
+          run $R plan.json full --threads $T --decoders $D
+          run $R plan.json full --threads $T --decoders $D
+          run $R plan.json full --threads $T --decoders $D --http1
+          run $P py_full --plan plan.json --threads $T --decoders $D
+          # download only (no decode)
+          run $P py_download --plan plan.json --threads $T
+          run $R plan.json download --threads $T --http1
+          run $R plan.json download --threads $T
+          # decode only (bytes already in memory)
+          run $P py_decode --plan plan.json --threads $T --decoders $D
+          run $R plan.json decode --threads $T --decoders $D --http1
+          $P compare --plan plan.json --py py_verify.npy --rust rust_verify.bin --results results.jsonl 2>&1 | tee -a log.txt || true
+          cat summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-rust-results
+          path: |
+            results.jsonl
+            summary.md
+            log.txt
