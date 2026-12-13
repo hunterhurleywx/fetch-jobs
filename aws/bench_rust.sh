@@ -14,6 +14,9 @@ THREADS=${THREADS//,/ }
 echo "machine: $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB RAM; ENS $INIT steps $STEPS threads $THREADS decoders $DEC" | tee "$O/log.txt"
 t0=$(date +%s)
 dnf install -y -q cmake clang clang-devel gcc gcc-c++ >/dev/null 2>&1 || echo "dnf install failed" | tee -a "$O/log.txt"
+pip install -q "cmake>=3.26" >/dev/null 2>&1  # AL2023's dnf cmake is 3.22; libaec-sys needs >= 3.26
+export CMAKE="$(python -c 'import cmake, os; print(os.path.join(cmake.CMAKE_BIN_DIR, "cmake"))')"
+echo "cmake: $("$CMAKE" --version | head -1)" | tee -a "$O/log.txt"
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -q >/dev/null 2>&1
 source "$HOME/.cargo/env"
 ( cd bench/rust_eps && cargo build --release -q 2>&1 | tail -n 20 ) | tee -a "$O/log.txt"
