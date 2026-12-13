@@ -6,6 +6,8 @@
 set -uo pipefail
 # experimental snowfall-total test run (Probability of Blizzard Conditions project): CAM_RUNS=snow, LEADS=window
 if [ "${CAM_RUNS:-}" = "snow" ]; then exec bash aws/snow_pipeline.sh; fi
+# research/87 Rust vs Python EPS download+decode bench: CAM_RUNS=benchrust, LEADS="<init> <steps,..> <threads,..> [decoders]"
+if [ "${CAM_RUNS:-}" = "benchrust" ]; then exec bash aws/bench_rust.sh; fi
 N=$(nproc)
 D="$DATE"
 L="cases/$D/logs"

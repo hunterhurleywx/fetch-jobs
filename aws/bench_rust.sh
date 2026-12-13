@@ -1,0 +1,45 @@
+#!/bin/bash
+# research/87 on AWS: ECMWF ENS eps_pl download + decode, production Python path vs Rust, on a many-core machine.
+# Started by aws/pipeline.sh when CAM_RUNS=benchrust. LEADS = "<ENS init YYYYMMDDHH> <steps a,b,c> <threads a,b> [decoders]".
+# Results (small text files) go to cases/$DATE/output/bench_rust/; nothing is cached or pushed.
+set -uo pipefail
+export HOME="${HOME:-/root}"
+D="$DATE"
+O="cases/$D/output/bench_rust"
+mkdir -p "$O" "cases/$D/logs"
+read -r INIT STEPS THREADS DEC <<< "$LEADS"
+DEC=${DEC:-$(nproc)}
+STEPS=${STEPS//,/ }
+THREADS=${THREADS//,/ }
+echo "machine: $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB RAM; ENS $INIT steps $STEPS threads $THREADS decoders $DEC" | tee "$O/log.txt"
+t0=$(date +%s)
+dnf install -y -q cmake clang clang-devel gcc gcc-c++ >/dev/null 2>&1 || echo "dnf install failed" | tee -a "$O/log.txt"
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -q >/dev/null 2>&1
+source "$HOME/.cargo/env"
+( cd bench/rust_eps && cargo build --release -q 2>&1 | tail -n 20 ) | tee -a "$O/log.txt"
+echo "toolchain + build: $(( $(date +%s) - t0 )) s" | tee -a "$O/log.txt"
+R=bench/rust_eps/target/release/rust_eps
+[ -x "$R" ] || { echo "!! rust build failed" | tee -a "$O/log.txt"; exit 1; }
+P="python -u bench/bench_rust_eps.py"
+RES="$O/results.jsonl"
+run() { echo ">> $*" | tee -a "$O/log.txt"; "$@" 2>&1 | tee -a "$O/log.txt" | grep '^RESULT' >> "$RES" || echo "!! failed: $*" | tee -a "$O/log.txt"; }
+$P plan --init "$INIT" --steps $STEPS --out "$O/plan.json" 2>&1 | tee -a "$O/log.txt"
+first=1
+for T in $THREADS; do
+  V1=""; V2=""
+  if [ $first = 1 ]; then V1="--verify $O/py_verify.npy"; V2="--verify $O/rust_verify.bin"; first=0; fi
+  # A B B A so network luck doesn't favour either side; same decoders count for both
+  run $P py_full --plan "$O/plan.json" --threads $T --decoders $DEC $V1
+  run $R "$O/plan.json" full --threads $T --decoders $DEC --http1 $V2
+  run $R "$O/plan.json" full --threads $T --decoders $DEC --http1
+  run $P py_full --plan "$O/plan.json" --threads $T --decoders $DEC
+  run $P py_download --plan "$O/plan.json" --threads $T
+  run $R "$O/plan.json" download --threads $T --http1
+done
+T1=${THREADS%% *}
+run $P py_decode --plan "$O/plan.json" --threads $T1 --decoders $DEC
+run $R "$O/plan.json" decode --threads $T1 --decoders $DEC --http1
+$P compare --plan "$O/plan.json" --py "$O/py_verify.npy" --rust "$O/rust_verify.bin" --results "$RES" 2>&1 | tee -a "$O/log.txt"
+mv summary.md "$O/" 2>/dev/null
+rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"
+exit 0
