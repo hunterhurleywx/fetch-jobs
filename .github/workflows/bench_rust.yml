@@ -65,7 +65,7 @@ jobs:
           run $R plan.json decode --threads $T --decoders $D --http1
           $P compare --plan plan.json --py py_verify.npy --rust rust_verify.bin --results results.jsonl 2>&1 | tee -a log.txt || true
           PLAN=plan.json; RES=results.jsonl; LOG=log.txt; T1=$T; DEC=$D
-          if [ "$SRC" != "eps_pl" ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY" || true; exit 0; fi
+          if [ "$SRC" != "eps_pl" ] && [ "$SRC" != "hres_snd" ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY" || true; exit 0; fi
           # ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
           run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
           run $R "$PLAN" full --threads $T1 --decoders $DEC --http1

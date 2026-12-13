@@ -45,7 +45,7 @@ run $P py_decode --plan "$O/plan.json" --threads $T1 --decoders $DEC
 run $R "$O/plan.json" decode --threads $T1 --decoders $DEC --http1
 $P compare --plan "$O/plan.json" --py "$O/py_verify.npy" --rust "$O/rust_verify.bin" --results "$RES" 2>&1 | tee -a "$O/log.txt"
 PLAN="$O/plan.json"; LOG="$O/log.txt"
-if [ "$SRC" != "eps_pl" ]; then mv summary.md "$O/" 2>/dev/null; rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"; exit 0; fi
+if [ "$SRC" != "eps_pl" ] && [ "$SRC" != "hres_snd" ]; then mv summary.md "$O/" 2>/dev/null; rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"; exit 0; fi
 # ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
 run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
 run $R "$PLAN" full --threads $T1 --decoders $DEC --http1
