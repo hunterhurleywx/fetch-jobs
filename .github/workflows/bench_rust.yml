@@ -1,5 +1,5 @@
 name: bench-rust
-run-name: bench rust vs python eps_pl ${{ inputs.init }} f${{ inputs.steps }}
+run-name: bench rust vs python ${{ inputs.source }} ${{ inputs.init }} f${{ inputs.steps }}
 # research/87: ECMWF ENS eps_pl download + decode. Our production Python path (fetch.coalesce + fetch.fetch_group +
 # fetch._decode in a 4-process pool) vs a Rust program (reqwest/tokio + gribberish/libaec) replaying the SAME merged
 # byte ranges. One ubuntu-latest runner, nothing cached or pushed. Results: job summary + artifact "bench-rust-results".
@@ -11,6 +11,9 @@ on:
         required: true
       steps:
         default: "72 96 120"
+      source:
+        description: "eps_pl (ECMWF ENS, CCSDS) or gefs_pl (NOAA GEFS 0.5)"
+        default: "eps_pl"
       threads:
         description: "concurrent requests (production UA pass: 48)"
         default: "48"
@@ -40,11 +43,12 @@ jobs:
           STEPS: ${{ inputs.steps }}
           T: ${{ inputs.threads }}
           D: ${{ inputs.decoders }}
+          SRC: ${{ inputs.source }}
         run: |
           R=bench/rust_eps/target/release/rust_eps
           P="python -u bench/bench_rust_eps.py"
           run() { echo ">> $*" | tee -a log.txt; "$@" 2>&1 | tee -a log.txt | grep '^RESULT' >> results.jsonl || echo "!! failed: $*" | tee -a log.txt; }
-          $P plan --init "$INIT" --steps $STEPS --out plan.json 2>&1 | tee -a log.txt
+          $P plan --source "$SRC" --init "$INIT" --steps $STEPS --out plan.json 2>&1 | tee -a log.txt
           # full download + decode, alternating order (A B B A) so network luck doesn't favour either side
           run $P py_full --plan plan.json --threads $T --decoders $D --verify py_verify.npy
           run $R plan.json full --threads $T --decoders $D --http1 --verify rust_verify.bin
@@ -61,6 +65,7 @@ jobs:
           run $R plan.json decode --threads $T --decoders $D --http1
           $P compare --plan plan.json --py py_verify.npy --rust rust_verify.bin --results results.jsonl 2>&1 | tee -a log.txt || true
           PLAN=plan.json; RES=results.jsonl; LOG=log.txt; T1=$T; DEC=$D
+          if [ "$SRC" != "eps_pl" ]; then cat summary.md >> "$GITHUB_STEP_SUMMARY" || true; exit 0; fi
           # ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
           run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
           run $R "$PLAN" full --threads $T1 --decoders $DEC --http1

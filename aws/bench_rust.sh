@@ -7,7 +7,8 @@ export HOME="${HOME:-/root}"
 D="$DATE"
 O="cases/$D/output/bench_rust"
 mkdir -p "$O" "cases/$D/logs"
-read -r INIT STEPS THREADS DEC <<< "$LEADS"
+read -r INIT STEPS THREADS DEC SRC <<< "$LEADS"
+SRC=${SRC:-eps_pl}
 DEC=${DEC:-$(nproc)}
 STEPS=${STEPS//,/ }
 THREADS=${THREADS//,/ }
@@ -26,7 +27,7 @@ R=bench/rust_eps/target/release/rust_eps
 P="python -u bench/bench_rust_eps.py"
 RES="$O/results.jsonl"
 run() { echo ">> $*" | tee -a "$O/log.txt"; "$@" 2>&1 | tee -a "$O/log.txt" | grep '^RESULT' >> "$RES" || echo "!! failed: $*" | tee -a "$O/log.txt"; }
-$P plan --init "$INIT" --steps $STEPS --out "$O/plan.json" 2>&1 | tee -a "$O/log.txt"
+$P plan --source "$SRC" --init "$INIT" --steps $STEPS --out "$O/plan.json" 2>&1 | tee -a "$O/log.txt"
 first=1
 for T in $THREADS; do
   V1=""; V2=""
@@ -44,6 +45,7 @@ run $P py_decode --plan "$O/plan.json" --threads $T1 --decoders $DEC
 run $R "$O/plan.json" decode --threads $T1 --decoders $DEC --http1
 $P compare --plan "$O/plan.json" --py "$O/py_verify.npy" --rust "$O/rust_verify.bin" --results "$RES" 2>&1 | tee -a "$O/log.txt"
 PLAN="$O/plan.json"; LOG="$O/log.txt"
+if [ "$SRC" != "eps_pl" ]; then mv summary.md "$O/" 2>/dev/null; rm -f "$O/py_verify.npy" "$O/rust_verify.bin" "$O/plan.json"; exit 0; fi
 # ---- round 2 (research/87 ideas 1-2): early-stop decode and prefix-only downloads ----
 run $R "$PLAN" full --threads $T1 --decoders $DEC --http1 --early
 run $R "$PLAN" full --threads $T1 --decoders $DEC --http1

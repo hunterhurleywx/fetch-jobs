@@ -24,7 +24,32 @@ import config  # noqa: E402
 import fetch  # noqa: E402
 
 
+def build_plan_ncep(a):
+    """GEFS pl (gefs_pl: a + b files, 31 members) exactly as fetch.get_gefs_member + fetch_ranges fetch them:
+    per file, fetch.ncep_ranges picks the messages and fetch._merge joins only touching ranges."""
+    init = datetime.strptime(a.init, "%Y%m%d%H")
+    groups, files = [], []
+    idx = 0
+    for fh in a.steps:
+        for mem in config.GEFS_MEMBERS:
+            for ab, spec in (("a", config.GEFS_PL_FIELDS_A), ("b", config.GEFS_PL_FIELDS_B)):
+                url = fetch.gefs_url(init, fh, mem, ab)
+                wanted = fetch.ncep_ranges(fetch.http_get(url + ".idx").decode(), spec, fh)
+                fparts = []
+                for gs, ge, parts in fetch._merge(wanted):
+                    groups.append({"url": url, "start": gs, "end": ge, "parts": [[ps, pe] for ps, pe, _ in parts],
+                                   "tags": [[fh, mem, k] for _, _, k in parts]})
+                    for ps, pe, k in parts:
+                        fparts.append([ps, pe, idx, k])
+                        idx += 1
+                files.append({"url": url, "parts": fparts})
+    return init, groups, files
+
+
 def build_plan(a):
+    if a.source == "gefs_pl":
+        init, groups, files = build_plan_ncep(a)
+        return finish_plan(a, groups, files)
     init = datetime.strptime(a.init, "%Y%m%d%H")
     msgs, urls, first = [], {}, None
     for fh in a.steps:
@@ -45,6 +70,10 @@ def build_plan(a):
         for s, e, parts in fetch.coalesce(sub):
             groups.append({"url": urls[fh], "start": s, "end": e, "parts": [[ps, pe] for ps, pe, _ in parts],
                            "tags": [list(t) for _, _, t in parts]})
+    return finish_plan(a, groups, None)
+
+
+def finish_plan(a, groups, files):
     # grid metadata + crop indices from the first message (eccodes), exactly as fetch._decode computes them
     g0 = groups[0]
     s0, e0 = g0["parts"][0]
@@ -58,7 +87,7 @@ def build_plan(a):
     rows_i, cols_i = fetch._grid_index(meta["latitudeOfFirstGridPointInDegrees"], meta["longitudeOfFirstGridPointInDegrees"],
                                        meta["jDirectionIncrementInDegrees"], meta["iDirectionIncrementInDegrees"],
                                        meta["Nj"], meta["Ni"], meta["jScansPositively"] == 1, "main")
-    plan = {"init": a.init, "steps": a.steps, "groups": groups, "rows": [int(x) for x in rows_i], "cols": [int(x) for x in cols_i],
+    plan = {"source": a.source, "files": files, "init": a.init, "steps": a.steps, "groups": groups, "rows": [int(x) for x in rows_i], "cols": [int(x) for x in cols_i],
             "ni": int(meta["Ni"]), "nj": int(meta["Nj"]), "verify_n": a.verify_n, "eccodes_packing": meta["packingType"],
             "n_messages": sum(len(g["parts"]) for g in groups),
             "msg_bytes": sum(e - s + 1 for g in groups for s, e in g["parts"]),
@@ -79,6 +108,31 @@ def emit(row):
     print("RESULT " + json.dumps(row), flush=True)
 
 
+def py_full_ncep(p, threads, decoders, verify_path):
+    fetch.init_decode_pool(decoders)
+    list(fetch.DECODE_POOL.map(abs, range(decoders * 4)))
+    t = time.time()
+    verify, n_ok = {}, 0
+    with ThreadPoolExecutor(threads) as ex:
+        futs = {ex.submit(fetch.fetch_ranges, f["url"], [(s, e, k) for s, e, _, k in f["parts"]]): f for f in p["files"]}
+        for fu in as_completed(futs):
+            f = futs[fu]
+            res = fu.result()
+            for s, e, i, k in f["parts"]:
+                n_ok += 1
+                if i < p["verify_n"]:
+                    verify[i] = res[k]
+    dt = time.time() - t
+    fetch.DECODE_POOL.shutdown()
+    fetch.DECODE_POOL = None
+    shape = (len(p["rows"]), len(p["cols"]))
+    if verify_path:
+        np.save(verify_path, np.stack([verify.get(i, np.full(shape, np.nan, np.float32)) for i in range(p["verify_n"])]))
+    emit({"impl": "py_full", "source": "gefs_pl", "threads": threads, "decoders": decoders, "seconds": dt,
+          "bytes": p["request_bytes"], "mb_s": p["request_bytes"] / 1e6 / dt, "messages": p["n_messages"], "decoded": n_ok,
+          "decode_errors": 0, "msgs_per_s": n_ok / dt, "retries": fetch.STATS.get("retries", 0)})
+
+
 def py_download(p, threads):
     t = time.time()
     with ThreadPoolExecutor(threads) as ex:
@@ -89,7 +143,10 @@ def py_download(p, threads):
 
 
 def py_full(p, threads, decoders, verify_path):
-    """Production path: fetch.fetch_group per merged request on `threads` threads, fetch._decode on `decoders` processes."""
+    """Production path: fetch.fetch_group per merged request on `threads` threads, fetch._decode on `decoders` processes.
+    NCEP sources: fetch.fetch_ranges per file (touching ranges merged, each decode waited on), as get_gefs_member."""
+    if p.get("source") == "gefs_pl":
+        return py_full_ncep(p, threads, decoders, verify_path)
     fetch.init_decode_pool(decoders)
     fetch._decode(fetch.http_get(p["groups"][0]["url"], tuple(p["groups"][0]["parts"][0])), "main")  # warm main process
     list(fetch.DECODE_POOL.map(abs, range(decoders * 4)))  # start the worker processes before timing
@@ -174,6 +231,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["plan", "py_download", "py_full", "py_decode", "compare"])
     ap.add_argument("--init")
+    ap.add_argument("--source", default="eps_pl", choices=["eps_pl", "gefs_pl"])
     ap.add_argument("--steps", nargs="+", type=int, default=[72, 96])
     ap.add_argument("--out", default="plan.json")
     ap.add_argument("--plan", default="plan.json")
