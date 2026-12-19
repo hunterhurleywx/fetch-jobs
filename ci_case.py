@@ -429,7 +429,7 @@ def part_model_ci():
                 if 1 <= fh <= maxfh:
                     jobs.append((model, init, fh, v))
     log(f"  model jobs {len(jobs)}")
-    with ThreadPoolExecutor(8) as ex:
+    with ThreadPoolExecutor(16) as ex:  # network-bound (byte-range reads); 8 threads took 21 min for 396 reads
         res = list(ex.map(lambda j: (j, model_fields(*j[:3])), jobs))
     by_run = {}
     for (model, init, fh, v), f in res:
