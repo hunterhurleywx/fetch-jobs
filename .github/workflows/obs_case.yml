@@ -19,6 +19,12 @@ on:
       parts:
         description: "all or comma list of raob,rtma,rap,sfc,hrrr,combo,goes,mrms"
         default: "all"
+      key_sites:
+        description: "RAOB sites for skew-T PNGs, e.g. KLBF,KDNR,KOAX (empty = the SE default list)"
+        default: ""
+      local_reports:
+        description: "1 = keep only storm reports inside the case box"
+        default: "0"
 jobs:
   obs:
     runs-on: ubuntu-latest
@@ -35,7 +41,7 @@ jobs:
           POGS_OBS_OUT: ${{ github.workspace }}/obs_out
         run: |
           set -o pipefail
-          python -u obs_case.py --date "${{ inputs.date }}" --region="${{ inputs.region }}" --hours "${{ inputs.hours }}" --core="${{ inputs.core }}" --parts "${{ inputs.parts }}" 2>&1 | tee obs_log.txt
+          python -u obs_case.py --date "${{ inputs.date }}" --region="${{ inputs.region }}" --hours "${{ inputs.hours }}" --core="${{ inputs.core }}" --parts "${{ inputs.parts }}" --key-sites "${{ inputs.key_sites }}" ${{ inputs.local_reports == '1' && '--local-reports' || '' }} 2>&1 | tee obs_log.txt
       - name: Keep the log with the outputs
         if: always()
         run: |

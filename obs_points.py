@@ -302,14 +302,19 @@ def jobs_for(src, valids):
                             for k in ("prslev", "2dfld")]
                     J.append(("REFS", f"{run:02d}Z {mem}", v, fh, urls))
         return J
-    model, run = ("RAP", int(src[3:])) if src.startswith("rap") else ("HRRR", int(src[4:]))
-    init = DAY + timedelta(hours=run)
+    model, digits = ("RAP", src[3:]) if src.startswith("rap") else ("HRRR", src[4:])
+    if len(digits) == 10:  # rapYYYYMMDDHH / hrrrYYYYMMDDHH: any run, e.g. the night before the case date (19 Dec 2026)
+        init = datetime.strptime(digits, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+        label = f"{init:%d/%H}Z"
+    else:
+        init = DAY + timedelta(hours=int(digits))
+        label = f"{int(digits):02d}Z"
     for v in valids:
         fh = int((v - init).total_seconds() // 3600)
         if fh < 0 or fh > (51 if model == "RAP" else 48):
             continue
         url = oc.rap_url(init, fh) if model == "RAP" else o2.hrrr_prs(init, fh)
-        J.append((model, f"{run:02d}Z", v, fh, [url]))
+        J.append((model, label, v, fh, [url]))
     return J
 
 

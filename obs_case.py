@@ -147,6 +147,10 @@ def setup_case(args):
     for kind, hhmm, la, lo, loc in reps:
         t = d + timedelta(hours=int(hhmm[:2]) + (24 if int(hhmm[:2]) < 12 else 0), minutes=int(hhmm[2:]))
         R.append(dict(kind=kind, time=t, lat=la, lon=lo, loc=loc))
+    if getattr(args, "local_reports", False):  # keep only reports inside the padded case box (19 Dec 2026)
+        W0, E0, S0, N0 = CASE["pad"]
+        R = [r for r in R if W0 <= r["lon"] <= E0 and S0 <= r["lat"] <= N0]
+        SUMMARY["notes"].append(f"reports kept inside the case box: {len(R)}")
     CASE["reports"] = R
     # SPC polygons
     polys = {}
@@ -497,6 +501,10 @@ RAOB_TABLE = {  # IEM id: (WMO, lat, lon)
     "KFWD": ("72249", 32.83, -97.30), "KRNK": ("72318", 37.20, -80.41), "KGSO": ("72317", 36.10, -79.94),
     "KDTX": ("72632", 42.70, -83.47), "KPIT": ("72520", 40.53, -80.22), "KCHS": ("72208", 32.90, -80.03),
     "KMAF": ("72265", 31.95, -102.19), "KAMA": ("72363", 35.23, -101.71),
+    # Plains / High Plains (19 Dec 2026, Probability of Convective Initiation: Wellfleet NE case)
+    "KLBF": ("72562", 41.13, -100.68), "KDNR": ("72469", 39.77, -104.87), "KOAX": ("72558", 41.32, -96.37),
+    "KDDC": ("72451", 37.76, -99.97), "KUNR": ("72662", 44.07, -103.21), "KABR": ("72659", 45.45, -98.41),
+    "KRIW": ("72672", 43.06, -108.48), "KBIS": ("72764", 46.77, -100.76), "KGJT": ("72476", 39.12, -108.53),
 }
 ALIAS = {"KBNA": "KOHX"}
 KEY_SITES = ["KILX", "KSGF", "KLZK", "KOHX", "KBMX", "KJAN"]
@@ -1627,7 +1635,11 @@ def main():
     ap.add_argument("--hours", default="12 15 18 21 00")
     ap.add_argument("--core", default="32.0,-87.0", help="our Day 1 core lat,lon")
     ap.add_argument("--parts", default="all")
+    ap.add_argument("--key-sites", default="", help="RAOB sites to draw skew-Ts for, e.g. KLBF,KDNR,KOAX (default: the SE list)")
+    ap.add_argument("--local-reports", action="store_true", help="keep only storm reports inside the case box")
     a = ap.parse_args()
+    if a.key_sites:
+        KEY_SITES[:] = [x.strip() for x in a.key_sites.split(",") if x.strip()]
     os.makedirs(OUT, exist_ok=True)
     setup_case(a)
     log("case", a.date, "points", CASE["points"])
