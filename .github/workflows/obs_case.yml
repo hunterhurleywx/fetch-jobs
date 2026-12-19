@@ -25,6 +25,9 @@ on:
       local_reports:
         description: "1 = keep only storm reports inside the case box"
         default: "0"
+      ci_args:
+        description: "non-empty = run ci_case.py with these arguments instead of obs_case.py (Probability of Convective Initiation)"
+        default: ""
 jobs:
   obs:
     runs-on: ubuntu-latest
@@ -34,13 +37,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf h5py
+      - run: pip install -q numpy scipy pandas requests eccodes matplotlib cartopy metpy xarray h5netcdf h5py netCDF4
       - name: Observation diagnosis (obs_case.py)
         continue-on-error: true
         env:
           POGS_OBS_OUT: ${{ github.workspace }}/obs_out
         run: |
           set -o pipefail
+          if [ -n "${{ inputs.ci_args }}" ]; then python -u ci_case.py --date "${{ inputs.date }}" ${{ inputs.ci_args }} 2>&1 | tee obs_log.txt; exit 0; fi
           python -u obs_case.py --date "${{ inputs.date }}" --region="${{ inputs.region }}" --hours "${{ inputs.hours }}" --core="${{ inputs.core }}" --parts "${{ inputs.parts }}" --key-sites "${{ inputs.key_sites }}" ${{ inputs.local_reports == '1' && '--local-reports' || '' }} 2>&1 | tee obs_log.txt
       - name: Keep the log with the outputs
         if: always()
@@ -51,6 +55,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: obs-case-${{ inputs.date }}
+          name: ${{ inputs.ci_args != '' && 'ci-case' || 'obs-case' }}-${{ inputs.date }}
           path: obs_out
           retention-days: 30
